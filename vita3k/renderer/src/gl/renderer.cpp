@@ -1203,7 +1203,7 @@ void GLState::preclose_action() {
     stop_shader_translate_threads();
 }
 
-void GLState::cleanup() {
+void GLState::cleanup(const bool preserve_frontend) {
     stop_shader_translate_threads();
 
     set_current();
@@ -1243,9 +1243,10 @@ void GLState::cleanup() {
     }
     downscale_targets.clear();
 
-    screen_renderer.destroy();
-
-    overlay_renderer.destroy();
+    if (!preserve_frontend) {
+        screen_renderer.destroy();
+        overlay_renderer.destroy();
+    }
 
     gxp_ptr_map.clear();
     shaders_cache_hashs.clear();
@@ -1257,8 +1258,17 @@ void GLState::cleanup() {
     render_abort = false;
     use_async_compilation = false;
     defer_gl_status_checks = false;
+    precompile_queue.clear();
+    precompile_requested = false;
+    precompile_complete.store(false, std::memory_order_relaxed);
+    precompile_progress = 0;
+    precompile_total = 0;
 
-    frame = nullptr;
+    if (context_is_current)
+        done_current();
+
+    if (!preserve_frontend)
+        frame = nullptr;
 }
 
 } // namespace renderer::gl
