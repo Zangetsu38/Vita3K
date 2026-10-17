@@ -20,6 +20,7 @@
 #include <gxm/functions.h>
 #include <mem/functions.h>
 #include <util/align.h>
+#include <util/log.h>
 
 #include <algorithm>
 #include <array>
@@ -28,8 +29,6 @@
 
 namespace renderer {
 
-// The widest surface is 4096 pixels
-static constexpr uint32_t MAX_ROW_PIXELS = 4096;
 static constexpr uint32_t MAX_PIXEL_BYTES = 8;
 
 namespace {
@@ -98,6 +97,20 @@ Address SurfaceDesc::end() const {
         // The last tile of a row can be past a stride that isn't a multiple of the tile size
         pixels = layout::tiled_index(std::max(align(width, layout::TILE_SIZE), align_down(stride, layout::TILE_SIZE)), align_down(height - 1, layout::TILE_SIZE), stride);
     return address + pixels * bytes_per_pixel;
+}
+
+std::optional<std::vector<uint8_t>> read_surface_memory(MemState &mem, const SurfaceDesc &surface) {
+    const Address end = surface.end();
+    if (end <= surface.address || !is_valid_addr_len(mem, surface.address, end - surface.address)) {
+        LOG_ERROR("Invalid guest surface at {}", log_hex(surface.address));
+        return std::nullopt;
+    }
+    std::vector<uint8_t> pixels(end - surface.address);
+    if (!read_guest_memory(mem, surface.address, pixels.data(), static_cast<uint32_t>(pixels.size()))) {
+        LOG_ERROR("Could not read guest surface at {}", log_hex(surface.address));
+        return std::nullopt;
+    }
+    return pixels;
 }
 
 bool SurfaceDesc::covers(const SurfaceDesc &other) const {

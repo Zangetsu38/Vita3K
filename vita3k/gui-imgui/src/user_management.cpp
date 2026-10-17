@@ -125,32 +125,32 @@ void init_user(GuiState &gui, EmuEnvState &emuenv, const std::string &user_id) {
     init_user_backgrounds(gui, emuenv);
     init_theme(gui, emuenv, emuenv.app.user_list.users[user_id].theme_id);
     init_notice_info(gui, emuenv);
+    init_user_trophy_migration(gui, emuenv);
     std::thread([&gui, &emuenv]() {
         init_v3kn_user_info(gui, emuenv);
     }).detach();
     gui.app_selector.is_app_list_sorted = false;
 }
 
-void open_user(GuiState &gui, EmuEnvState &emuenv) {
-    gui.vita_area.user_management = false;
+void init_user_start_screen_background(GuiState &gui, EmuEnvState &emuenv) {
     const auto &user = emuenv.app.user_list.users[emuenv.io.user_id];
 
     if (user.start_type == "image")
         init_user_start_background(gui, user.start_path);
     else
         init_theme_start_background(gui, emuenv, user.theme_id);
+}
+
+void open_user(GuiState &gui, EmuEnvState &emuenv) {
+    gui.vita_area.user_management = false;
+    init_user_start_screen_background(gui, emuenv);
 
     gui.vita_area.information_bar = true;
     gui.vita_area.start_screen = true;
 
 #ifdef USE_VITA3K_UPDATE
-    if (emuenv.cfg.check_for_updates) {
-        std::thread update_vita3k_thread([&gui]() {
-            if (init_vita3k_update(gui))
-                gui.help_menu.vita3k_update = true;
-        });
-        update_vita3k_thread.detach();
-    }
+    if (emuenv.cfg.check_for_updates)
+        start_vita3k_update_check();
 #endif
 }
 

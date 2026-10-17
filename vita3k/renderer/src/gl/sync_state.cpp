@@ -492,7 +492,7 @@ void sync_texture(GLState &state, GLContext &context, MemState &mem, std::size_t
     }
 
     glActiveTexture(static_cast<GLenum>(static_cast<std::size_t>(GL_TEXTURE0) + index));
-    state.surface_cache.set_gamma_sampling(index, 0);
+    state.surface_cache.set_gamma_sampling(mem, index, 0);
 
     // linear strided textures use the mag filter as the min filter too
     const bool point_sampled = (texture.mag_filter == SCE_GXM_TEXTURE_FILTER_POINT)
@@ -522,14 +522,14 @@ void sync_texture(GLState &state, GLContext &context, MemState &mem, std::size_t
     // Guest memory never has the pixels of a scene when surfaces can't be stored
     TextureSource source;
     if (can_be_surface && GLState::can_store_surfaces)
-        source = state.surface_writes.find_source(state, describe_texture(texture));
+        source = state.surface_state(mem)->surface_writes.find_source(state, describe_texture(texture));
     // Another surface can have newer pixels in the memory of the target
     const bool target_is_newest = !GLState::can_store_surfaces || state.disable_surface_sync || source.color == data_addr;
 
     if (can_be_surface && target.data.address() == data_addr && target_is_newest && !covers_part_of_target && !target_stored_rawly) {
         texture_as_surface = context.current_color_attachment;
         if (texture.gamma_mode) {
-            if (const GLuint view = state.surface_cache.srgb_view_of(static_cast<GLuint>(texture_as_surface)))
+            if (const GLuint view = state.surface_cache.srgb_view_of(mem, static_cast<GLuint>(texture_as_surface)))
                 texture_as_surface = view;
         }
         swizzle_surface = color::translate_swizzle(context.record.color_surface.colorFormat);
@@ -587,10 +587,10 @@ void sync_texture(GLState &state, GLContext &context, MemState &mem, std::size_t
 
                 if (texture_as_surface && texture.gamma_mode) {
                     const GLuint surface = static_cast<GLuint>(texture_as_surface);
-                    texture_as_surface = state.surface_cache.retrieve_srgb_copy(surface);
+                    texture_as_surface = state.surface_cache.retrieve_srgb_copy(mem, surface);
                     if (texture_as_surface == surface)
                         // stored as sRGB: if a later draw stores it as RGBA8, the unit must still decode
-                        state.surface_cache.set_gamma_sampling(index, surface);
+                        state.surface_cache.set_gamma_sampling(mem, index, surface);
                     else if (filterable_surface && (state.res_multiplier > 1.0f))
                         generate_surface_mipmaps(static_cast<GLuint>(texture_as_surface), state.res_multiplier);
                 }
@@ -700,7 +700,10 @@ void sync_texture(GLState &state, GLContext &context, MemState &mem, std::size_t
     } else {
         renderer::texture::finish_writes_to_texture(state, mem, texture);
         if (config.texture_cache) {
-            state.texture_cache.cache_and_bind_texture(texture, mem);
+            if (!state.texture_cache.cache_and_bind_texture(texture, mem)) {
+                glBindTexture(GL_TEXTURE_2D, 0);
+                glBindTexture(GL_TEXTURE_CUBE_MAP, 0);
+            }
         } else {
             texture::bind_texture_without_cache(state.texture_cache, texture, mem);
         }

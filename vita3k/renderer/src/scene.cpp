@@ -19,6 +19,7 @@
 
 #include <gxm/functions.h>
 #include <gxm/types.h>
+#include <mem/functions.h>
 #include <renderer/color_store.h>
 #include <renderer/commands.h>
 #include <renderer/driver_functions.h>
@@ -124,9 +125,9 @@ COMMAND(handle_set_context) {
         render_context->record.color_surface = *color_surface;
         const SurfaceDesc drawn = describe_drawn_surface(*color_surface, *rt);
         store_overwritten_surfaces(renderer, mem, drawn);
-        renderer.surface_writes.next_scene(drawn);
+        renderer.surface_state(mem)->surface_writes.next_scene(drawn);
     } else {
-        renderer.surface_writes.next_scene(std::nullopt);
+        renderer.surface_state(mem)->surface_writes.next_scene(std::nullopt);
         render_context->record.color_surface.data = nullptr;
         render_context->record.color_surface.downscale = false;
     }
@@ -140,7 +141,7 @@ COMMAND(handle_set_context) {
     // For depth and for stencil
     std::array<bool, 2> in_memory{ has_memory && renderer.can_store_samples(true), has_memory && renderer.can_store_samples(false) };
     const bool force_store = depth_stencil_surface && !depth_stencil_surface->disabled() && depth_stencil_surface->force_store;
-    const SurfaceWrites &writes = renderer.surface_writes;
+    SurfaceWrites &writes = renderer.surface_state(mem)->surface_writes;
     const bool loads_image = load_surface && load_surface->force_load
         && !(in_memory[load_surface->depth_data ? 0 : 1] && writes.has_samples_in_memory(load_surface->depth_data.address(), SamplesKind::Depth) && writes.has_samples_in_memory(load_surface->stencil_data.address(), SamplesKind::Stencil));
     if (!load_surface) {
@@ -174,7 +175,7 @@ COMMAND(handle_set_context) {
         DepthStencilDesc loaded{};
         if (load_surface->force_load)
             loaded = { describe_depth(*load_surface, width, height), describe_stencil(*load_surface, width, height) };
-        const SamplesStart start = renderer.surface_writes.begin_samples(renderer, mem, loaded, drawn, force_store, in_memory);
+        const SamplesStart start = writes.begin_samples(renderer, mem, loaded, drawn, force_store, in_memory);
         render_context->loaded_samples = loaded;
         if (start == SamplesStart::Memory) {
             for (const std::optional<SurfaceDesc> &surface : loaded) {
@@ -213,10 +214,22 @@ void signal_notifications(State &state, MemState &mem, const SceGxmNotification 
 
     std::unique_lock<std::mutex> lock(state.notification_mutex);
 
-    if (vertex_notification.address)
-        *vertex_notification.address.get(mem) = vertex_notification.value;
-    if (fragment_notification.address)
-        *fragment_notification.address.get(mem) = fragment_notification.value;
+    for (const SceGxmNotification &notification : { vertex_notification, fragment_notification }) {
+        if (!notification.address)
+            continue;
+        const Address address = notification.address.address();
+        const GuestMemoryRange range{ address, sizeof(notification.value) };
+        const uint64_t pin = address % alignof(uint32_t) ? 0 : pin_guest_memory(mem, std::span(&range, 1));
+        if (!pin) {
+            LOG_ERROR("Invalid GPU notification destination {}", log_hex(address));
+            continue;
+        }
+        if (!is_writable_addr_len(mem, address, sizeof(notification.value))
+            || !prepare_guest_memory_write(mem, address, sizeof(notification.value))
+            || !write_guest_memory(mem, address, &notification.value, sizeof(notification.value)))
+            LOG_ERROR("Invalid GPU notification destination {}", log_hex(address));
+        unpin_guest_memory(mem, pin);
+    }
 
     // unlocking before a notify should be faster
     lock.unlock();
@@ -231,7 +244,7 @@ COMMAND(handle_sync_surface_data) {
     // The scene leaves the rest of the memory as it was
     const SurfaceDesc surface = describe_drawn_surface(render_context->record.color_surface, *render_context->current_render_target);
 
-    const bool store = surface.address && renderer.cpu_read_watch.should_store(renderer, mem, surface);
+    const bool store = surface.address && renderer.surface_state(mem)->cpu_read_watch.should_store(renderer, mem, surface);
     // The store writes to the pages it shares with other surfaces
     if (store)
         store_skipped_surfaces(renderer, mem, surface.address, surface.end());
@@ -240,18 +253,18 @@ COMMAND(handle_sync_surface_data) {
     // Without draws the scene leaves the depth and stencil as they were
     if (!render_context->scene_has_draws)
         render_context->stored_samples = {};
-    renderer.surface_writes.end_samples(render_context->scene_has_draws);
+    renderer.surface_state(mem)->surface_writes.end_samples(render_context->scene_has_draws);
     for (const std::optional<SurfaceDesc> &samples : render_context->stored_samples) {
         if (!samples)
             continue;
-        const bool store_samples = renderer.cpu_read_watch.should_store(renderer, mem, *samples);
+        const bool store_samples = renderer.surface_state(mem)->cpu_read_watch.should_store(renderer, mem, *samples);
         if (store_samples) {
             store_skipped_surfaces(renderer, mem, samples->address, samples->end());
-            renderer.store_surface(*samples);
+            renderer.store_surface(mem, *samples);
         }
         // A skipped store is done before anything uses the memory
         if (store_samples || !renderer.disable_surface_sync)
-            renderer.surface_writes.mark_samples_stored(*samples);
+            renderer.surface_state(mem)->surface_writes.mark_samples_stored(*samples);
     }
 
 #if DEBUG_FRAMEBUFFER
@@ -259,11 +272,14 @@ COMMAND(handle_sync_surface_data) {
     if (store && config.color_surface_debug && gxm::bits_per_pixel(gxm::get_base_format(surface.format)) == 32) {
         renderer.completions.push(HostWork{ [&mem, surface]() {
             const std::string filename = fmt::format("color_surface_0x{:X}.png", surface.address);
+            const auto guest_pixels = read_surface_memory(mem, surface);
+            if (!guest_pixels)
+                return;
 
             const layout::Image image{ surface.layout, surface.width, surface.height, surface.stride, 4 };
             const uint32_t row_bytes = surface.width * 4;
             std::vector<uint8_t> pixels(static_cast<size_t>(row_bytes) * surface.height);
-            layout::to_linear(image, Ptr<uint8_t>(surface.address).get(mem), pixels.data(), row_bytes, { 0, 0, surface.width, surface.height });
+            layout::to_linear(image, guest_pixels->data(), pixels.data(), row_bytes, { 0, 0, surface.width, surface.height });
 
             // Assuming output is RGBA
             const int result = stbi_write_png(filename.c_str(), surface.width, surface.height, 4, pixels.data(), row_bytes);
@@ -276,7 +292,7 @@ COMMAND(handle_sync_surface_data) {
 #endif
 
     if (vertex_notification.address || fragment_notification.address)
-        renderer.completions.push(NotificationSignal{ vertex_notification, fragment_notification });
+        renderer.completions.push(NotificationSignal{ vertex_notification, fragment_notification, &mem });
     renderer.completions.run(renderer, mem, false);
 }
 
@@ -293,7 +309,7 @@ COMMAND(handle_mid_scene_flush) {
     if (renderer.current_backend == Backend::Vulkan) {
         vulkan::mid_scene_flush(*reinterpret_cast<vulkan::VKContext *>(render_context), notification);
         if (notification.address)
-            renderer.completions.push(NotificationSignal{ notification, {} });
+            renderer.completions.push(NotificationSignal{ notification, {}, &mem });
     }
 }
 
@@ -316,9 +332,10 @@ COMMAND(handle_draw) {
 
     if (!render_context->scene_has_draws) {
         render_context->scene_has_draws = true;
-        renderer.surface_writes.begin_draws(mem, render_context->current_render_target->multisample_mode);
+        auto &writes = renderer.surface_state(mem)->surface_writes;
+        writes.begin_draws(mem, render_context->current_render_target->multisample_mode);
         // A scene without draws leaves the image as it is, and what the draw reads can still come from it
-        if (renderer.surface_writes.loads_samples()) {
+        if (writes.loads_samples()) {
             const DepthStencilDesc &loaded = render_context->loaded_samples;
             // A transfer after the start of the scene can still be queued
             for (const std::optional<SurfaceDesc> &surface : loaded) {

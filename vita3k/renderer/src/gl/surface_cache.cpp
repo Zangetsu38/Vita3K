@@ -28,6 +28,109 @@
 
 namespace renderer::gl {
 
+GLProcessSurfaceCache &GLSurfaceCache::for_process(MemState &mem) {
+    auto &cache = processes[&mem];
+    if (!cache)
+        cache = std::make_unique<GLProcessSurfaceCache>();
+    cache->support_srgb_decode = support_srgb_decode;
+    cache->support_unclamped_depth = support_unclamped_depth;
+    return *cache;
+}
+
+void GLSurfaceCache::cleanup_process(MemState &mem) {
+    const auto it = processes.find(&mem);
+    if (it == processes.end())
+        return;
+    it->second->cleanup();
+    processes.erase(it);
+}
+
+void GLSurfaceCache::cleanup() {
+    for (auto &[_, cache] : processes)
+        cache->cleanup();
+    processes.clear();
+    target = nullptr;
+}
+
+void GLSurfaceCache::begin_scene(MemState &mem, Ptr<void> address) {
+    for_process(mem).begin_scene(address);
+}
+
+void GLSurfaceCache::end_scene(MemState &mem) {
+    for_process(mem).end_scene();
+}
+
+GLuint GLSurfaceCache::retrieve_color_surface_texture_handle(State &state, MemState &mem, std::uint16_t width, std::uint16_t height,
+    std::uint32_t stride, SceGxmColorBaseFormat format, Ptr<void> address, SurfaceTextureRetrievePurpose purpose,
+    std::uint32_t &swizzle, bool srgb, Address surface) {
+    return for_process(mem).retrieve_color_surface_texture_handle(state, mem, width, height, stride, format, address, purpose, swizzle, srgb, surface);
+}
+
+GLuint GLSurfaceCache::retrieve_depth_stencil_texture_handle(State &state, MemState &mem, const SceGxmDepthStencilSurface &surface,
+    std::int32_t width, std::int32_t height, bool is_reading) {
+    return for_process(mem).retrieve_depth_stencil_texture_handle(state, mem, surface, width, height, is_reading);
+}
+
+GLuint GLSurfaceCache::retrieve_framebuffer_handle(State &state, MemState &mem, SceGxmColorSurface *color, SceGxmDepthStencilSurface *depth_stencil,
+    GLuint *color_handle, GLuint *ds_handle) {
+    GLProcessSurfaceCache &cache = for_process(mem);
+    cache.set_render_target(target);
+    return cache.retrieve_framebuffer_handle(state, mem, color, depth_stencil, color_handle, ds_handle);
+}
+
+GLuint GLSurfaceCache::find_color_surface(MemState &mem, const SurfaceDesc &surface) {
+    return for_process(mem).find_color_surface(surface);
+}
+
+const GLDepthStencilSurfaceCacheInfo *GLSurfaceCache::find_samples(MemState &mem, const SurfaceDesc &surface) {
+    return for_process(mem).find_samples(surface);
+}
+
+GLuint GLSurfaceCache::retrieve_ping_pong_color_surface_texture_handle(MemState &mem, Ptr<void> address, float multiplier) {
+    return for_process(mem).retrieve_ping_pong_color_surface_texture_handle(address, multiplier);
+}
+
+GLuint GLSurfaceCache::retrieve_srgb_copy(MemState &mem, GLuint texture, bool *created) {
+    return for_process(mem).retrieve_srgb_copy(texture, created);
+}
+
+GLuint GLSurfaceCache::srgb_view_of(MemState &mem, GLuint texture) {
+    return for_process(mem).srgb_view_of(texture);
+}
+
+void GLSurfaceCache::set_color_surface_srgb(MemState &mem, Ptr<void> address, bool srgb) {
+    for_process(mem).set_color_surface_srgb(address, srgb);
+}
+
+void GLSurfaceCache::flush_srgb_attachment(MemState &mem, GLuint texture) {
+    for_process(mem).flush_srgb_attachment(texture);
+}
+
+void GLSurfaceCache::set_gamma_sampling(MemState &mem, std::size_t unit, GLuint surface) {
+    for_process(mem).set_gamma_sampling(unit, surface);
+}
+
+void GLSurfaceCache::refresh_gamma_samplings(MemState &mem) {
+    for_process(mem).refresh_gamma_samplings();
+}
+
+GLuint GLSurfaceCache::retrieve_float_blend_framebuffer_handle(MemState &mem, GLuint color, GLuint depth) {
+    return for_process(mem).retrieve_float_blend_framebuffer_handle(color, depth);
+}
+
+GLuint GLSurfaceCache::sourcing_color_surface_for_presentation(MemState &mem, Ptr<const void> address, uint32_t width, uint32_t height,
+    std::uint32_t pitch, float *uvs, float multiplier, SceFVector2 &texture_size, SceGxmColorFormat &format) {
+    return for_process(mem).sourcing_color_surface_for_presentation(address, width, height, pitch, uvs, multiplier, texture_size, format);
+}
+
+std::vector<uint32_t> GLSurfaceCache::dump_frame(MemState &mem, Ptr<const void> address, uint32_t width, uint32_t height,
+    uint32_t pitch, float multiplier, bool support_get_texture_sub_image) {
+    return for_process(mem).dump_frame(address, width, height, pitch, multiplier, support_get_texture_sub_image);
+}
+
+Address GLSurfaceCache::transfer_fill(const State &state, MemState &mem, const SceGxmTransferImage &dest, std::uint32_t fill_color) {
+    return for_process(mem).transfer_fill(state, dest, fill_color);
+}
 static constexpr std::uint64_t CASTED_UNUSED_TEXTURE_PURGE_SECS = 40;
 
 void generate_surface_mipmaps(GLuint texture, float res_multiplier) {
@@ -70,9 +173,9 @@ static void set_sampling_parameters(const SamplingParameters &values) {
         glTexParameteri(GL_TEXTURE_2D, SAMPLING_PARAMETERS[i], values[i]);
 }
 
-GLSurfaceCache::GLSurfaceCache() = default;
+GLProcessSurfaceCache::GLProcessSurfaceCache() = default;
 
-void GLSurfaceCache::cleanup() {
+void GLProcessSurfaceCache::cleanup() {
     color_surface_textures.clear();
     scene_color_address = 0;
     srgb_copies.clear();
@@ -104,7 +207,7 @@ void GLSurfaceCache::cleanup() {
     target = nullptr;
 }
 
-void GLSurfaceCache::do_typeless_copy(const GLuint dest_texture, const GLuint source_texture, const GLenum dest_internal,
+void GLProcessSurfaceCache::do_typeless_copy(const GLuint dest_texture, const GLuint source_texture, const GLenum dest_internal,
     const GLenum dest_upload_format, const GLenum dest_type, const int dest_bpp, const GLenum source_format, const GLenum source_type,
     const int source_bpp, const int dest_x, const int y, const int source_texture_width, const int dest_width, const int height) {
     const int start_byte = dest_x * dest_bpp;
@@ -177,7 +280,7 @@ void GLSurfaceCache::do_typeless_copy(const GLuint dest_texture, const GLuint so
     glPixelStorei(GL_UNPACK_ALIGNMENT, unpack_alignment);
 }
 
-GLuint GLSurfaceCache::retrieve_color_surface_texture_handle(State &state, MemState &mem, std::uint16_t width, std::uint16_t height, const std::uint32_t pixel_stride,
+GLuint GLProcessSurfaceCache::retrieve_color_surface_texture_handle(State &state, MemState &mem, std::uint16_t width, std::uint16_t height, const std::uint32_t pixel_stride,
     const SceGxmColorBaseFormat base_format, Ptr<void> address, SurfaceTextureRetrievePurpose purpose, std::uint32_t &swizzle,
     bool srgb, Address surface) {
     // Create the key to access the cache struct
@@ -272,7 +375,7 @@ GLuint GLSurfaceCache::retrieve_color_surface_texture_handle(State &state, MemSt
             erase_framebuffers_for_color(info);
             // Clear out. We will recreate later
             release_srgb_copies(info);
-            state.surface_writes.remove_image(static_cast<Address>(ite->first));
+            state.surface_state(mem)->surface_writes.remove_image(static_cast<Address>(ite->first));
             color_surface_textures.erase(ite);
             invalidated = true;
         } else if (surface_stat_changed) {
@@ -763,7 +866,7 @@ GLuint GLSurfaceCache::retrieve_color_surface_texture_handle(State &state, MemSt
         erase_framebuffers_for_color(evicted);
 
         last_use_color_surface_index.erase(last_use_color_surface_index.begin());
-        state.surface_writes.remove_image(evicted_address);
+        state.surface_state(mem)->surface_writes.remove_image(evicted_address);
         color_surface_textures.erase(first_key);
     }
 
@@ -772,7 +875,7 @@ GLuint GLSurfaceCache::retrieve_color_surface_texture_handle(State &state, MemSt
     return texture_handle_return;
 }
 
-void GLSurfaceCache::save_scene_start(GLColorSurfaceCacheInfo &info) {
+void GLProcessSurfaceCache::save_scene_start(GLColorSurfaceCacheInfo &info) {
     GLint width = 0, height = 0, internal_format = 0;
     glBindTexture(GL_TEXTURE_2D, info.gl_texture[0]);
     glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &width);
@@ -804,7 +907,7 @@ void GLSurfaceCache::save_scene_start(GLColorSurfaceCacheInfo &info) {
     glCopyImageSubData(info.gl_texture[0], GL_TEXTURE_2D, 0, 0, 0, 0, info.scene_start_texture[0], GL_TEXTURE_2D, 0, 0, 0, 0, width, height, 1);
 }
 
-void GLSurfaceCache::begin_scene(Ptr<void> color_address) {
+void GLProcessSurfaceCache::begin_scene(Ptr<void> color_address) {
     scene_color_address = color_address.address();
     const auto ite = color_surface_textures.find(scene_color_address);
     // only the surfaces already read while rendered to are saved
@@ -812,19 +915,19 @@ void GLSurfaceCache::begin_scene(Ptr<void> color_address) {
         save_scene_start(*ite->second);
 }
 
-void GLSurfaceCache::release_srgb_copies(const GLColorSurfaceCacheInfo &info) {
+void GLProcessSurfaceCache::release_srgb_copies(const GLColorSurfaceCacheInfo &info) {
     srgb_copies.erase(info.gl_texture[0]);
     srgb_copies.erase(info.gl_expected_read_texture_view[0]);
     for (const auto &casted : info.casted_textures)
         srgb_copies.erase(casted->texture[0]);
 }
 
-GLuint GLSurfaceCache::srgb_view_of(const GLuint texture) const {
+GLuint GLProcessSurfaceCache::srgb_view_of(const GLuint texture) const {
     const auto view = srgb_views.find(texture);
     return (view != srgb_views.end()) ? view->second : 0;
 }
 
-GLuint GLSurfaceCache::retrieve_srgb_copy(GLuint texture, bool *created) {
+GLuint GLProcessSurfaceCache::retrieve_srgb_copy(GLuint texture, bool *created) {
     if (const GLuint view = srgb_view_of(texture))
         return view;
 
@@ -911,7 +1014,7 @@ static void respecify_keeping_content(const GLuint texture, const GLenum interna
     glBindTexture(GL_TEXTURE_2D, last_texture);
 }
 
-GLuint GLSurfaceCache::find_color_surface(const SurfaceDesc &surface) const {
+GLuint GLProcessSurfaceCache::find_color_surface(const SurfaceDesc &surface) const {
     const auto ite = color_surface_textures.find(surface.address);
     if (ite == color_surface_textures.end())
         return 0;
@@ -922,7 +1025,7 @@ GLuint GLSurfaceCache::find_color_surface(const SurfaceDesc &surface) const {
     return info.gl_texture[0];
 }
 
-const GLDepthStencilSurfaceCacheInfo *GLSurfaceCache::find_samples(const SurfaceDesc &surface) const {
+const GLDepthStencilSurfaceCacheInfo *GLProcessSurfaceCache::find_samples(const SurfaceDesc &surface) const {
     for (const size_t index : last_use_depth_stencil_surface_index) {
         const GLDepthStencilSurfaceCacheInfo &info = depth_stencil_textures[index];
         const Ptr<void> data = surface.has_depth() ? info.surface.depth_data : info.surface.stencil_data;
@@ -932,7 +1035,7 @@ const GLDepthStencilSurfaceCacheInfo *GLSurfaceCache::find_samples(const Surface
     return nullptr;
 }
 
-void GLSurfaceCache::set_color_surface_srgb(Ptr<void> address, bool srgb) {
+void GLProcessSurfaceCache::set_color_surface_srgb(Ptr<void> address, bool srgb) {
     const auto ite = color_surface_textures.find(address.address());
     if (ite == color_surface_textures.end())
         return;
@@ -952,7 +1055,7 @@ void GLSurfaceCache::set_color_surface_srgb(Ptr<void> address, bool srgb) {
     info.is_ping_pong_mipmapped = false;
 }
 
-void GLSurfaceCache::flush_srgb_attachment(GLuint texture) {
+void GLProcessSurfaceCache::flush_srgb_attachment(GLuint texture) {
     if (pending_srgb_flush.empty() || !pending_srgb_flush.erase(texture))
         return;
 
@@ -986,7 +1089,7 @@ void GLSurfaceCache::flush_srgb_attachment(GLuint texture) {
 #endif
 }
 
-void GLSurfaceCache::set_gamma_sampling(std::size_t unit, GLuint surface) {
+void GLProcessSurfaceCache::set_gamma_sampling(std::size_t unit, GLuint surface) {
     if (surface)
         gamma_samplings[unit] = { surface, false };
     else
@@ -1001,7 +1104,7 @@ static void copy_sampling_parameters(const GLuint from, const GLuint to) {
     set_sampling_parameters(values);
 }
 
-void GLSurfaceCache::refresh_gamma_samplings() {
+void GLProcessSurfaceCache::refresh_gamma_samplings() {
     if (gamma_samplings.empty())
         return;
 
@@ -1048,7 +1151,7 @@ void GLSurfaceCache::refresh_gamma_samplings() {
         glActiveTexture(GL_TEXTURE0);
 }
 
-GLuint GLSurfaceCache::retrieve_ping_pong_color_surface_texture_handle(Ptr<void> address, float mipmap_res_multiplier) {
+GLuint GLProcessSurfaceCache::retrieve_ping_pong_color_surface_texture_handle(Ptr<void> address, float mipmap_res_multiplier) {
     auto ite = color_surface_textures.find(address.address());
     if (ite == color_surface_textures.end()) {
         return 0;
@@ -1091,7 +1194,7 @@ GLuint GLSurfaceCache::retrieve_ping_pong_color_surface_texture_handle(Ptr<void>
 // The Vita keeps one depth sample per MSAA sample: twice as many rows, and twice as many columns with 4x MSAA,
 // so games sample the depth of a multisampled render target with these sizes. This renderer does not draw
 // multisampled render targets at a higher resolution, so stretch the depth to one texel per sample.
-GLuint GLSurfaceCache::retrieve_depth_samples(GLDepthStencilSurfaceCacheInfo &info, SceGxmMultisampleMode multisample_mode, std::int32_t width, std::int32_t height) {
+GLuint GLProcessSurfaceCache::retrieve_depth_samples(GLDepthStencilSurfaceCacheInfo &info, SceGxmMultisampleMode multisample_mode, std::int32_t width, std::int32_t height) {
     const std::int32_t scale_x = (multisample_mode == SCE_GXM_MULTISAMPLE_4X) ? 2 : 1;
     const std::int32_t scale_y = (multisample_mode != SCE_GXM_MULTISAMPLE_NONE) ? 2 : 1;
 
@@ -1239,7 +1342,7 @@ static bool respecify_depth_stencil_texture(GLenum internal_format, GLsizei old_
 #endif
 }
 
-void GLSurfaceCache::set_stencil_address(State &state, MemState &mem, GLDepthStencilSurfaceCacheInfo &info, Ptr<void> stencil_data) {
+void GLProcessSurfaceCache::set_stencil_address(State &state, MemState &mem, GLDepthStencilSurfaceCacheInfo &info, Ptr<void> stencil_data) {
     if (info.surface.stencil_data == stencil_data)
         return;
 
@@ -1253,7 +1356,7 @@ void GLSurfaceCache::set_stencil_address(State &state, MemState &mem, GLDepthSte
     info.surface.stencil_data = stencil_data;
 }
 
-GLuint GLSurfaceCache::retrieve_depth_stencil_texture_handle(State &state, MemState &mem, const SceGxmDepthStencilSurface &surface, std::int32_t force_width, std::int32_t force_height, const bool is_reading) {
+GLuint GLProcessSurfaceCache::retrieve_depth_stencil_texture_handle(State &state, MemState &mem, const SceGxmDepthStencilSurface &surface, std::int32_t force_width, std::int32_t force_height, const bool is_reading) {
     if (!target) {
         LOG_ERROR("Unable to retrieve Depth Stencil texture with no active render target!");
         return 0;
@@ -1297,13 +1400,13 @@ GLuint GLSurfaceCache::retrieve_depth_stencil_texture_handle(State &state, MemSt
             if (!is_stencil_only) {
                 // The same depth can come with stencil at another address
                 set_stencil_address(state, mem, cached_info, surface.stencil_data);
-            } else if (surface.force_load && !(state.surface_writes.can_load_stencil() && state.surface_writes.has_samples_in_memory(cached_info.surface.depth_data.address(), SamplesKind::Depth))) {
+            } else if (surface.force_load && !(state.surface_state(mem)->surface_writes.can_load_stencil() && state.surface_state(mem)->surface_writes.has_samples_in_memory(cached_info.surface.depth_data.address(), SamplesKind::Depth))) {
                 store_skipped_samples(state, mem, cached_info.surface.depth_data.address());
             } else { // The scene can replace the depth of the texture too
                 release_samples(state, mem, cached_info.surface.depth_data.address(), SamplesKind::Depth);
             }
         } else {
-            const SceGxmMultisampleMode multisample_mode = state.surface_writes.get_multisample_mode(surface.depth_data.address(), SamplesKind::Depth);
+            const SceGxmMultisampleMode multisample_mode = state.surface_state(mem)->surface_writes.get_multisample_mode(surface.depth_data.address(), SamplesKind::Depth);
             if (multisample_mode != SCE_GXM_MULTISAMPLE_NONE || cached_info.width != force_width || cached_info.height != force_height)
                 return retrieve_depth_samples(cached_info, multisample_mode, force_width, force_height);
         }
@@ -1407,7 +1510,7 @@ GLuint GLSurfaceCache::retrieve_depth_stencil_texture_handle(State &state, MemSt
     return depth_stencil_textures[found_index].gl_texture[0];
 }
 
-GLuint GLSurfaceCache::retrieve_framebuffer_handle(State &state, MemState &mem, SceGxmColorSurface *color, SceGxmDepthStencilSurface *depth_stencil,
+GLuint GLProcessSurfaceCache::retrieve_framebuffer_handle(State &state, MemState &mem, SceGxmColorSurface *color, SceGxmDepthStencilSurface *depth_stencil,
     GLuint *color_texture_handle, GLuint *ds_texture_handle) {
     if (!target) {
         LOG_ERROR("Unable to retrieve framebuffer with no active render target!");
@@ -1437,10 +1540,10 @@ GLuint GLSurfaceCache::retrieve_framebuffer_handle(State &state, MemState &mem, 
             info.linear = linear;
         }
         if (GLState::can_store_surfaces
-            && state.surface_writes.begin_scene(state, mem, image, uncleared_color_textures.contains(color_handle))
+            && state.surface_state(mem)->surface_writes.begin_scene(state, mem, image, uncleared_color_textures.contains(color_handle))
             && static_cast<GLState &>(state).load_color_surface(mem, color_handle, image)) {
             uncleared_color_textures.erase(color_handle);
-            state.surface_writes.mark_loaded(image.address);
+            state.surface_state(mem)->surface_writes.mark_loaded(image.address);
         }
     } else {
         color_handle = target->attachments[0];
@@ -1522,11 +1625,11 @@ GLuint GLSurfaceCache::retrieve_framebuffer_handle(State &state, MemState &mem, 
     return fb[0];
 }
 
-bool GLSurfaceCache::can_view_as_srgb(const GLenum internal_format) const {
+bool GLProcessSurfaceCache::can_view_as_srgb(const GLenum internal_format) const {
     return support_srgb_decode && glTextureView && ((internal_format == GL_RGBA8) || (internal_format == GL_SRGB8_ALPHA8));
 }
 
-void GLSurfaceCache::allocate_color_storage(GLColorSurfaceCacheInfo &info, const bool store_rawly, const GLenum internal_format, const GLenum upload_format, const GLenum data_type, const float res_multiplier) {
+void GLProcessSurfaceCache::allocate_color_storage(GLColorSurfaceCacheInfo &info, const bool store_rawly, const GLenum internal_format, const GLenum upload_format, const GLenum data_type, const float res_multiplier) {
     const GLuint texture = info.gl_texture[0];
     glBindTexture(GL_TEXTURE_2D, texture);
     uncleared_color_textures.insert(texture);
@@ -1562,7 +1665,7 @@ void GLSurfaceCache::allocate_color_storage(GLColorSurfaceCacheInfo &info, const
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
 }
 
-void GLSurfaceCache::erase_framebuffers_for_color(const GLColorSurfaceCacheInfo &info) {
+void GLProcessSurfaceCache::erase_framebuffers_for_color(const GLColorSurfaceCacheInfo &info) {
     const GLuint tex = info.gl_texture[0];
     const GLuint fv = info.gl_float_view[0];
     const GLuint sv = info.gl_srgb_view[0];
@@ -1576,7 +1679,7 @@ void GLSurfaceCache::erase_framebuffers_for_color(const GLColorSurfaceCacheInfo 
         srgb_views.erase(tex);
 }
 
-GLuint GLSurfaceCache::retrieve_float_blend_framebuffer_handle(GLuint color_handle, GLuint ds_handle) {
+GLuint GLProcessSurfaceCache::retrieve_float_blend_framebuffer_handle(GLuint color_handle, GLuint ds_handle) {
     const auto view_it = raw_to_float_view.find(color_handle);
     if (view_it == raw_to_float_view.end())
         return 0;
@@ -1599,7 +1702,7 @@ GLuint GLSurfaceCache::retrieve_float_blend_framebuffer_handle(GLuint color_hand
     return fb[0];
 }
 
-GLuint GLSurfaceCache::sourcing_color_surface_for_presentation(Ptr<const void> address, uint32_t width, uint32_t height, const std::uint32_t pitch, float *uvs, const float res_multiplier, SceFVector2 &texture_size, SceGxmColorFormat &color_format) {
+GLuint GLProcessSurfaceCache::sourcing_color_surface_for_presentation(Ptr<const void> address, uint32_t width, uint32_t height, const std::uint32_t pitch, float *uvs, const float res_multiplier, SceFVector2 &texture_size, SceGxmColorFormat &color_format) {
     auto ite = color_surface_textures.lower_bound(address.address());
     if (ite == color_surface_textures.end()) {
         return 0;
@@ -1645,7 +1748,7 @@ GLuint GLSurfaceCache::sourcing_color_surface_for_presentation(Ptr<const void> a
     return 0;
 }
 
-std::vector<uint32_t> GLSurfaceCache::dump_frame(Ptr<const void> address, uint32_t width, uint32_t height, uint32_t pitch, float res_multiplier, bool support_get_texture_sub_image) {
+std::vector<uint32_t> GLProcessSurfaceCache::dump_frame(Ptr<const void> address, uint32_t width, uint32_t height, uint32_t pitch, float res_multiplier, bool support_get_texture_sub_image) {
     auto ite = color_surface_textures.lower_bound(address.address());
     if (ite == color_surface_textures.end() || ite->second->pixel_stride != pitch) {
         return {};
@@ -1688,7 +1791,7 @@ std::vector<uint32_t> GLSurfaceCache::dump_frame(Ptr<const void> address, uint32
     return frame;
 }
 
-Address GLSurfaceCache::transfer_fill(const State &state, const SceGxmTransferImage &dest, std::uint32_t fill_color) {
+Address GLProcessSurfaceCache::transfer_fill(const State &state, const SceGxmTransferImage &dest, std::uint32_t fill_color) {
     if (dest.width == 0 || dest.height == 0)
         return 0;
 

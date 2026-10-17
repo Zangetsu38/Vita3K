@@ -65,6 +65,53 @@ uint32_t pixel_index(const Image &image, uint32_t x, uint32_t y) {
     return 0;
 }
 
+bool for_each_span(const Image &image, const Rect &rect, const std::function<bool(uint32_t, uint32_t)> &visit) {
+    if (rect.x > image.width || rect.width > image.width - rect.x || rect.y > image.height || rect.height > image.height - rect.y)
+        return false;
+    if (!rect.width || !rect.height)
+        return true;
+    if (image.type == Type::Swizzled && (!std::has_single_bit(image.width) || !std::has_single_bit(image.height)))
+        return false;
+    const uint32_t x_end = rect.x + rect.width;
+    const uint32_t y_end = rect.y + rect.height;
+    if (image.type == Type::Swizzled) {
+        const uint32_t side = std::min(image.width, image.height);
+        const uint32_t bits = std::bit_width(side) - 1;
+        const uint32_t count = image.width * image.height;
+        uint32_t start = 0;
+        uint32_t length = 0;
+        for (uint32_t i = 0; i < count; i++) {
+            uint32_t x = gather_bits(i >> 1) & (side - 1);
+            uint32_t y = gather_bits(i) & (side - 1);
+            const uint32_t square = (i >> (2 * bits)) << bits;
+            if (image.width >= image.height)
+                x |= square;
+            else
+                y |= square;
+            if (x >= rect.x && x < x_end && y >= rect.y && y < y_end) {
+                if (!length)
+                    start = i;
+                length++;
+            } else if (length) {
+                if (!visit(start, length))
+                    return false;
+                length = 0;
+            }
+        }
+        return !length || visit(start, length);
+    }
+
+    for (uint32_t y = rect.y; y < y_end; y++) {
+        for (uint32_t x = rect.x; x < x_end;) {
+            const uint32_t length = image.type == Type::Linear ? x_end - x : std::min(TILE_SIZE - x % TILE_SIZE, x_end - x);
+            if (!visit(pixel_index(image, x, y), length))
+                return false;
+            x += length;
+        }
+    }
+    return true;
+}
+
 // Copies the pixels of rect between guest and linear, to linear when ToLinear is true. Linear rows
 // and the 32 pixel rows of a tile are contiguous in guest memory. Swizzled pixels are copied one at
 // a time in guest order, so only the first width * height pixels of guest are touched.
