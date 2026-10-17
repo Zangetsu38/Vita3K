@@ -18,6 +18,7 @@
 #include <display/functions.h>
 
 #include <cheat/functions.h>
+#include <config/state.h>
 #include <ctrl/functions.h>
 #include <dialog/state.h>
 #include <display/state.h>
@@ -53,7 +54,7 @@ static void vblank_sync_thread(EmuEnvState &emuenv) {
     int logged_rate = NATIVE_VBLANK_RATE;
 
     const cheat::JitInvalidate invalidate_jit = [&emuenv](uint32_t address, size_t size) {
-        emuenv.kernel.invalidate_jit_cache(address, size);
+        emuenv.kernel.invalidate_jit_cache(emuenv.mem, address, size);
     };
 
     while (!display.abort.load()) {
@@ -105,7 +106,14 @@ static void vblank_sync_thread(EmuEnvState &emuenv) {
 
                 // Cheat codes are re-applied on every vblank, the same way the Vita cheat plugins do.
                 // The pad is read here rather than taken from the game, which may stop reading it while a button is held.
-                cheat::set_buttons(emuenv.cheat, ctrl_peek_buttons(emuenv, 1));
+                const auto buttons = ctrl_peek_buttons(emuenv, 1);
+                cheat::set_buttons(emuenv.cheat, buttons);
+                auto power_buttons = buttons;
+                if (emuenv.cfg.current_config.pstv_mode) {
+                    for (int port = 2; port <= SCE_CTRL_MAX_WIRELESS_NUM; ++port)
+                        power_buttons |= ctrl_peek_buttons(emuenv, port);
+                }
+                update_power_ps_button(emuenv, power_buttons);
                 cheat::apply(emuenv.cheat, emuenv.mem, invalidate_jit);
             }
 
@@ -165,8 +173,10 @@ SceInt32 wait_until_vblank(EmuEnvState &emuenv, ThreadState &thread, uint64_t ta
 void set_next_rendered_frame(EmuEnvState &emuenv, const DisplayFrameInfo &frame, const bool next_vblank) {
     // Under the lock the vblank thread counts in, so the vblank the frame is shown at stays exact
     const std::lock_guard<std::mutex> lock(emuenv.display.display_info_mutex);
-    emuenv.display.next_rendered_frame = frame;
-    emuenv.display.last_setframe_vblank_count = emuenv.display.vblank_count + (next_vblank ? 1 : 0);
+    emuenv.display.sce_frame = frame;
+    if (emuenv.display.active_display_pid <= 0 || emuenv.display.active_display_pid == frame.owner_pid)
+        emuenv.display.next_rendered_frame = frame;
+    emuenv.display.setframe_vblank_counts[frame.owner_pid] = emuenv.display.vblank_count + (next_vblank ? 1 : 0);
     emuenv.renderer->should_display = true;
 }
 
@@ -184,12 +194,21 @@ void DisplayState::deinit(KernelState &kernel) {
 
     {
         const std::lock_guard<std::mutex> guard(display_info_mutex);
+        sce_frame = {};
         next_rendered_frame = {};
+        background_frame = {};
+        active_display_pid = 0;
+        process_frames.clear();
+        process_frame_planes.clear();
+        setframe_vblank_counts.clear();
+        frame_buf_callback = 0;
+        frame_buf_callback_notified_pids.clear();
     }
 
     vblank_count = 0;
     vcount_60hz = 0;
-    last_setframe_vblank_count = 0;
-
     vblank_rate = 60;
+    power_display_off.store(false, std::memory_order_relaxed);
+    // pretty sure we set this on game boot
+    fullscreen = false;
 }

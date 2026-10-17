@@ -95,6 +95,9 @@ struct CPUState {
     virtual uint32_t get_tpidrurw() = 0;
     virtual void set_tpidrurw(uint32_t val) = 0;
 
+    virtual uint32_t get_tpidrprw() = 0;
+    virtual void set_tpidrprw(uint32_t val) = 0;
+
     virtual float get_float_reg(uint8_t idx) = 0;
     virtual void set_float_reg(uint8_t idx, float val) = 0;
 
