@@ -115,7 +115,7 @@ struct GLDepthStencilSurfaceCacheInfo : public GLSurfaceCacheInfo {
 
 void generate_surface_mipmaps(GLuint texture, float res_multiplier);
 
-class GLSurfaceCache {
+class GLProcessSurfaceCache {
 private:
     static constexpr std::uint32_t MAX_CACHE_SIZE_PER_CONTAINER = 64;
 
@@ -182,7 +182,7 @@ public:
     bool support_srgb_decode = false;
     bool support_unclamped_depth = false;
 
-    explicit GLSurfaceCache();
+    explicit GLProcessSurfaceCache();
 
     void cleanup();
 
@@ -209,7 +209,7 @@ public:
     GLuint retrieve_depth_stencil_texture_handle(State &state, MemState &mem, const SceGxmDepthStencilSurface &surface, std::int32_t force_width,
         std::int32_t force_height);
     // The texture with the depth that source says for a texture unit, 0 if there is none
-    GLuint retrieve_depth_as_texture(const State &state, std::size_t unit, const TextureSource &source, std::int32_t width, std::int32_t height);
+    GLuint retrieve_depth_as_texture(State &state, MemState &mem, std::size_t unit, const TextureSource &source, std::int32_t width, std::int32_t height);
     GLuint retrieve_framebuffer_handle(State &state, MemState &mem, SceGxmColorSurface *color, SceGxmDepthStencilSurface *depth_stencil,
         GLuint *color_texture_handle = nullptr, GLuint *ds_texture_handle = nullptr);
     GLuint retrieve_float_blend_framebuffer_handle(GLuint color_handle, GLuint ds_handle);
@@ -226,6 +226,48 @@ public:
     std::vector<uint32_t> dump_frame(Ptr<const void> address, uint32_t width, uint32_t height, uint32_t pitch, float res_multiplier, bool support_get_texture_sub_image);
     // Fills the pixels of a surface too, whose address it returns, or 0 if there is none or it can't
     Address transfer_fill(const State &state, const SceGxmTransferImage &dest, std::uint32_t fill_color);
+};
+
+class GLSurfaceCache {
+    std::unordered_map<const MemState *, std::unique_ptr<GLProcessSurfaceCache>> processes;
+    const GLRenderTarget *target = nullptr;
+
+    GLProcessSurfaceCache &for_process(MemState &mem);
+
+public:
+    bool support_srgb_decode = false;
+    bool support_unclamped_depth = false;
+
+    void cleanup();
+    void cleanup_process(MemState &mem);
+    void set_render_target(const GLRenderTarget *new_target) { target = new_target; }
+    void begin_scene(MemState &mem, Ptr<void> address);
+    void end_scene(MemState &mem);
+
+    GLuint retrieve_color_surface_texture_handle(State &state, MemState &mem, std::uint16_t width, std::uint16_t height, std::uint32_t stride,
+        SceGxmColorBaseFormat format, Ptr<void> address, SurfaceTextureRetrievePurpose purpose, std::uint32_t &swizzle, bool srgb = false, Address surface = 0);
+    GLuint retrieve_depth_stencil_texture_handle(State &state, MemState &mem, const SceGxmDepthStencilSurface &surface,
+        std::int32_t width = -1, std::int32_t height = -1);
+    GLuint retrieve_depth_as_texture(State &state, MemState &mem, std::size_t unit, const TextureSource &source, std::int32_t width, std::int32_t height);
+    GLuint retrieve_framebuffer_handle(State &state, MemState &mem, SceGxmColorSurface *color, SceGxmDepthStencilSurface *depth_stencil,
+        GLuint *color_handle = nullptr, GLuint *ds_handle = nullptr);
+    GLuint find_color_surface(MemState &mem, const SurfaceDesc &surface);
+    const GLDepthStencilSurfaceCacheInfo *find_samples(MemState &mem, const SurfaceDesc &surface);
+
+    GLuint retrieve_ping_pong_color_surface_texture_handle(MemState &mem, Ptr<void> address, float multiplier);
+    GLuint retrieve_srgb_copy(MemState &mem, GLuint texture, bool *created = nullptr);
+    GLuint srgb_view_of(MemState &mem, GLuint texture);
+    void set_color_surface_srgb(MemState &mem, Ptr<void> address, bool srgb);
+    void flush_srgb_attachment(MemState &mem, GLuint texture);
+    void set_gamma_sampling(MemState &mem, std::size_t unit, GLuint surface);
+    void refresh_gamma_samplings(MemState &mem);
+    GLuint retrieve_float_blend_framebuffer_handle(MemState &mem, GLuint color, GLuint depth);
+
+    GLuint sourcing_color_surface_for_presentation(MemState &mem, Ptr<const void> address, uint32_t width, uint32_t height,
+        std::uint32_t pitch, float *uvs, float multiplier, SceFVector2 &texture_size, SceGxmColorFormat &format);
+    std::vector<uint32_t> dump_frame(MemState &mem, Ptr<const void> address, uint32_t width, uint32_t height,
+        uint32_t pitch, float multiplier, bool support_get_texture_sub_image);
+    Address transfer_fill(const State &state, MemState &mem, const SceGxmTransferImage &dest, std::uint32_t fill_color);
 };
 } // namespace gl
 } // namespace renderer

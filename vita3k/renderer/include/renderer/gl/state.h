@@ -82,6 +82,7 @@ struct GLState : public renderer::State {
 
     GLTextureCache texture_cache;
     GLSurfaceCache surface_cache;
+    MemState *display_mem = nullptr;
 
     ScreenRenderer screen_renderer;
     OverlayRenderer overlay_renderer;
@@ -170,7 +171,7 @@ struct GLState : public renderer::State {
     void swap_window() override;
     bool set_current() override;
     void done_current() override;
-    std::vector<uint32_t> dump_frame(DisplayState &display, uint32_t &width, uint32_t &height) override;
+    std::vector<uint32_t> dump_frame(DisplayState &display, uint32_t &width, uint32_t &height, bool include_background) override;
 
     int get_supported_filters() override;
     void set_screen_filter(const std::string_view &filter) override;
@@ -205,12 +206,12 @@ struct GLState : public renderer::State {
         return can_store_surfaces;
     }
     void load_samples(MemState &mem, const DepthStencilDesc &loaded, const SceGxmDepthStencilSurface &surface) override;
-    void store_surface(const SurfaceDesc &surface) override;
+    void store_surface(MemState &mem, const SurfaceDesc &surface) override;
     bool wait_fence(uint64_t fence, bool wait) override;
     // Starts the copy of the texture that holds the surface to a readback buffer, nothing if its format can't be stored
-    std::optional<SurfaceStore> start_color_store(GLuint texture, const SurfaceDesc &surface);
+    std::optional<SurfaceStore> start_color_store(MemState &mem, GLuint texture, const SurfaceDesc &surface);
     // The same for depth or stencil samples, nothing if no texture has them
-    std::optional<SurfaceStore> start_samples_store(const SurfaceDesc &surface);
+    std::optional<SurfaceStore> start_samples_store(MemState &mem, const SurfaceDesc &surface);
     // A buffer of at least size bytes, bound for the GPU to write to
     std::unique_ptr<ReadbackBuffer> bind_readback_buffer(size_t size);
     // Copies the surface from guest memory to the texture that holds it, false if it can't
