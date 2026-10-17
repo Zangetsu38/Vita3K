@@ -50,6 +50,8 @@ struct GuestExit {
         stopped,
         // Guest code fetched from memory it may not run
         fault,
+        // A temporary Silent Hill diagnostic needs to wait outside the JIT
+        silent_hill_intro_wait,
     };
     Kind kind;
     uint32_t value = 0;

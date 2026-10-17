@@ -19,6 +19,7 @@
 
 #include <cpu/common.h>
 #include <kernel/callback.h>
+#include <kernel/scheduler.h>
 #include <kernel/types.h>
 #include <kernel/waitable.h>
 #include <mem/block.h>
@@ -27,17 +28,21 @@
 #include <algorithm>
 #include <condition_variable>
 #include <expected>
+#include <functional>
 #include <initializer_list>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <utility>
 
 struct ThreadState;
 using ThreadStateRef = Ref<ThreadState>;
 struct KernelState;
+struct ThreadTlsInfo;
 class Callback;
 using CallbackRef = Ref<Callback>;
+using CallbackPtr = CallbackRef;
 class EventFlag;
 class Mutex;
 class RWLock;
@@ -97,7 +102,7 @@ private:
     friend class Ref<ThreadState>;
 
     // A dormant thread with its stack and TLS, which runs on cpu
-    ThreadState(SceUID id, KernelState &kernel, MemState &mem, CPUStatePtr cpu, const char *name, Address entry_point, int init_priority, SceInt32 affinity_mask, int stack_size, SceUInt32 attr);
+    ThreadState(SceUID id, KernelState &kernel, MemState &mem, CPUStatePtr cpu, const char *name, Address entry_point, int init_priority, SceInt32 affinity_mask, int stack_size, SceUInt32 attr, const ThreadTlsInfo &tls_info);
 
 public:
     // The thread's place in the queue of the object it waits on
@@ -131,6 +136,7 @@ public:
     // Lifecycle
     // Starts a dormant thread at entry_point, and its START handlers run first
     int start(SceSize arglen, Ptr<void> argp);
+    void set_startup_callback(std::function<void(ThreadState &)> callback);
     // Ends the thread like sceKernelExitThread: the end handler runs, then it parks dormant
     void exit(SceInt32 status);
     // Ends the thread like sceKernelExitDeleteThread: the end handler runs, then it's deleted
@@ -155,8 +161,9 @@ public:
 
     // Status and info
     ThreadStatus get_status() const;
+    bool is_exiting() const { return exiting(); }
     // The thread's info, as sceKernelGetThreadInfo reports it
-    SceKernelThreadInfo info();
+    std::optional<SceKernelThreadInfo> info();
     // The room left on the stack, all of it for a dormant thread
     int stack_free_size() const;
     // A word of the thread's TLS, by its TLS_* index
@@ -171,6 +178,10 @@ public:
     // below the ceiling of a mutex it holds, which applies it at its free. Returns the priority it ran
     // at before.
     int change_base_priority(int new_priority);
+    // The kernel access level set for this thread.
+    SceInt32 get_permission() const;
+    // Changes the kernel access level and returns the previous one.
+    SceInt32 change_permission(SceInt32 new_permission);
     // Changes the cores the thread may run on, and the ones its TLS shows. Returns the old mask.
     SceInt32 change_affinity_mask(SceInt32 new_affinity_mask);
 
@@ -213,6 +224,8 @@ public:
     SceUID add_callback(CallbackRef cb);
     // Notifies cb with arg from notifier_id and ends a wait with callbacks, unless cb is closed
     void notify_callback(Callback &cb, SceInt32 arg, SceUID notifier_id);
+    // Notifies cb and waits for it to finish or for the owner thread to exit.
+    void notify_callback_and_wait(Callback &cb, SceInt32 arg);
     // Drops cb's pending notifications
     void cancel_callback(Callback &cb);
     // cb's pending notifications
@@ -270,6 +283,7 @@ private:
     friend class Waitable;
     friend class Event;
     friend class Mutex;
+    friend class Scheduler;
 
     WaitRequest request;
 
@@ -361,6 +375,7 @@ private:
     std::optional<uint32_t> run_callback(Address fn, std::initializer_list<uint32_t> args);
     // Ends the thread's run and returns whether it parks dormant for another start
     bool finish_run(std::unique_lock<std::mutex> &lock);
+    void wait_for_silent_hill_intro();
     // Calls the guest's data abort handler with the abort context on the stack, without thread_mutex held
     void dispatch_abort(Address fault_addr);
     // Unlists cb and removes its UID, with thread_mutex held
@@ -375,6 +390,8 @@ private:
     // Fixed when the thread is created
     KernelState &kernel;
     MemState &mem;
+    SceUID process_id = 0;
+    SceInt32 permission = 0;
 
     mutable std::mutex thread_mutex;
     // The one condition variable. The thread's waits, its dormant park and its holds wait on it,
@@ -383,7 +400,7 @@ private:
 
     // The rest is guarded by mutex, unless it says otherwise
 
-    // Lifecycle. RUNNING, READY, WAITING, DORMANT or DELETED, SUSPENDED is only reported.
+    // Lifecycle. RUNNING, WAITING, DORMANT or DELETED, SUSPENDED is only reported.
     ThreadStatus status = ThreadStatus::dormant;
     // The exit status the guest sees: DORMANT until the first start, NOT_DORMANT while the thread
     // runs, then what it returned or exited with
@@ -396,6 +413,7 @@ private:
     bool run_start_callback = false;
     // The thread runs its thread event handlers. Set and cleared by run_event_handlers().
     bool running_event_handlers = false;
+    std::function<void(ThreadState &)> startup_callback;
 
     // Priority and affinity
     // The priority the guest set, which a start resets to init_priority
@@ -405,6 +423,7 @@ private:
     // The priority the thread runs at, which its TLS and info show
     int priority;
     SceInt32 affinity_mask;
+    Scheduler::Node sched;
 
     // Waits
     // What the thread waits on, empty otherwise. The wait sets it and whoever ends the wait clears it.
@@ -506,3 +525,19 @@ bool ThreadState::change_wait(std::unique_lock<std::mutex> &lock, Step step) {
     const Ref<Waitable> object = Ref<Waitable>::from(*waited);
     return object->change_wait(*this, lock, step);
 }
+
+class ThreadHostWait {
+public:
+    explicit ThreadHostWait(ThreadStateRef thread)
+        : thread_(std::move(thread)) {
+        if (thread_)
+            wait_.emplace(*thread_);
+    }
+
+    ThreadHostWait(const ThreadHostWait &) = delete;
+    ThreadHostWait &operator=(const ThreadHostWait &) = delete;
+
+private:
+    ThreadStateRef thread_;
+    std::optional<ThreadState::HostWait> wait_;
+};

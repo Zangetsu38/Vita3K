@@ -464,7 +464,7 @@ bool is_lle_module(SceSysmoduleModuleId module_id, EmuEnvState &emuenv) {
 static constexpr auto auto_lle_module_names = {
     "libc", "libSceFt2", "libpvf", "libfiber", "libhttp", "libssl", "libult", "libsas", "libpgf", "libfios2",
     "libsystemgesture", "libSceXml", "libSceSqlite", "librudp", "adhoc_matching", "libscemp4", "libatrac", "libface",
-    "libsmart", "libsceavplayer", "libSceJson"
+    "libsmart", "libsceavplayer", "libSceJson", "libpaf", "libshellsvc"
 };
 
 bool is_lle_module(const std::string &module_name, EmuEnvState &emuenv) {
@@ -477,4 +477,10 @@ bool is_lle_module(const std::string &module_name, EmuEnvState &emuenv) {
             return true;
     }
     return false;
+}
+
+bool is_module_loaded(KernelState &kernel, const MemState &mem, SceSysmoduleModuleId module_id) {
+    std::lock_guard<std::mutex> guard(kernel.mutex);
+    const auto process = kernel.loaded_sysmodules.find(&mem);
+    return process != kernel.loaded_sysmodules.end() && process->second.contains(module_id);
 }

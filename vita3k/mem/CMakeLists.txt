@@ -11,11 +11,13 @@ add_library(
 	include/mem/util.h
 	src/allocator.cpp
 	src/mem.cpp
+	src/mspace.cpp
 )
 
 target_include_directories(mem PUBLIC include)
 
 target_link_libraries(mem PUBLIC util)
+target_link_libraries(mem PRIVATE dlmalloc)
 
 if(TRACY_ENABLE_ON_CORE_COMPONENTS)
 	target_link_libraries(mem PRIVATE tracy)

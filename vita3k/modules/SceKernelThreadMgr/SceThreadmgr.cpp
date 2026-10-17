@@ -18,20 +18,70 @@
 #include "SceThreadmgr.h"
 #include <modules/module_parent.h>
 
+#include <cpu/state.h>
+#include <io/state.h>
 #include <kernel/callback.h>
 #include <kernel/state.h>
 #include <kernel/sync_primitives.h>
+#include <kernel/sysmem_state.h>
+#include <kernel/thread/lightweight.h>
 #include <kernel/types.h>
-#include <modules/sysmem_state.h>
+#include <mem/functions.h>
 #include <packages/functions.h>
 
+#include <array>
 #include <chrono>
+#include <cstdint>
+#include <cstring>
 #include <span>
+#include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 
 #include <util/tracy.h>
 TRACY_MODULE_NAME(SceThreadmgr);
+
+namespace threadmgr {
+
+SceInt32 register_thread_event_handler(EmuEnvState &emuenv, SceUID thread_id, SceUID thread_mask, SceUInt32 mask, Ptr<const void> handler, Address common) {
+    const ThreadStatePtr caller = emuenv.kernel.get_thread(thread_id);
+    if (!caller)
+        return SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID;
+
+    SceUID target = thread_mask;
+    SceUID target_process_id = 0;
+    if (thread_mask == 0) {
+        target = thread_id;
+    } else if (thread_mask == SCE_KERNEL_THREAD_EVENT_TARGET_PROCESS) {
+        const auto identity = emuenv.kernel.get_process_identity(caller->cpu->mem);
+        if (!identity) {
+            LOG_ERROR("Cannot register process thread event handler without a process identity");
+            return SCE_KERNEL_ERROR_INVALID_ARGUMENT;
+        }
+        target_process_id = identity->pid;
+    }
+    const ThreadEventRegistration registration{ handler, common, target, target_process_id };
+    const std::lock_guard<std::mutex> event_lock(emuenv.kernel.thread_event_mutex);
+
+    if (mask & SCE_KERNEL_THREAD_EVENT_TYPE_START) {
+        if (emuenv.kernel.thread_event_start.handler)
+            LOG_WARN("Multiple thread handlers are not supported");
+
+        emuenv.kernel.thread_event_start = registration;
+    }
+
+    if (mask & SCE_KERNEL_THREAD_EVENT_TYPE_END) {
+        if (emuenv.kernel.thread_event_end.handler)
+            LOG_WARN("Multiple thread handlers are not supported");
+
+        emuenv.kernel.thread_event_end = registration;
+    }
+
+    return SCE_KERNEL_OK;
+}
+
+} // namespace threadmgr
 
 inline static uint64_t get_current_time() {
     return std::chrono::duration_cast<std::chrono::microseconds>(
@@ -39,22 +89,17 @@ inline static uint64_t get_current_time() {
         .count();
 }
 
-// Copies the start of full to info, as many bytes as the size the game set in info asks for, with
-// the size of the whole struct in its size field. A size past the struct must be refused before.
-template <typename T>
-static void write_info(T *info, T full) {
-    full.size = sizeof(T);
-    memcpy(info, &full, info->size);
-}
-
-// Same as write_info, for a call that takes the size apart from the struct
 template <typename T>
 static void write_info(T *info, T full, SceSize size) {
     full.size = sizeof(T);
     memcpy(info, &full, size);
 }
 
-// Copies a guest string of at most out.size() - 1 characters to out. Returns its length, out.size() if it is longer, or -1 if a byte isn't mapped.
+template <typename T>
+static void write_info(T *info, T full) {
+    write_info(info, full, info->size);
+}
+
 static int copy_guest_string(const MemState &mem, Ptr<const char> str, std::span<char> out) {
     const int size = static_cast<int>(out.size());
     for (int length = 0; length < size; length++) {
@@ -72,7 +117,24 @@ static int copy_guest_string(const MemState &mem, Ptr<const char> str, std::span
     return size;
 }
 
-// Waits on any event, such as a simple event, a timer or a message pipe.
+static TimerRef find_process_timer(EmuEnvState &emuenv, SceUID thread_id, SceUID timer_id) {
+    const auto process_id = emuenv.kernel.get_thread_process_id(thread_id);
+    if (!process_id)
+        return {};
+    const TimerRef timer = emuenv.kernel.objects.find<Timer>(timer_id);
+    if (!timer || (timer->creator_process_id != *process_id && !(timer->attr & SCE_KERNEL_ATTR_OPENABLE)))
+        return {};
+    return timer;
+}
+
+// Finds a simple event, timer, or message pipe, which all expose event bits.
+static EventRef find_event(EmuEnvState &emuenv, SceUID thread_id, SceUID event_id) {
+    if (emuenv.kernel.objects.find<Timer>(event_id))
+        return find_process_timer(emuenv, thread_id, event_id);
+    return ref_cast<Event>(emuenv.kernel.objects.find(event_id));
+}
+
+// Waits on a simple event, timer, or message pipe, which all expose event bits.
 SceInt32 wait_event(EmuEnvState &emuenv, const char *export_name, SceUID thread_id, SceUID event_id, SceUInt32 bit_pattern, SceUInt32 *result_pattern, SceUInt64 *user_data, SceUInt32 *timeout, bool callbacks) {
     // The wait writes to local copies that go to the guest when it returns, so callbacks that run
     // during the wait still see the old values. Outputs the wait doesn't write are 0.
@@ -82,9 +144,11 @@ SceInt32 wait_event(EmuEnvState &emuenv, const char *export_name, SceUID thread_
     SceUInt64 *const data_copy = user_data ? &data : nullptr;
     SceUInt32 time_left = timeout ? *timeout : 0;
     SceUInt32 *const timeout_copy = timeout ? &time_left : nullptr;
-    const ThreadStateRef thread = emuenv.kernel.get_thread(thread_id);
+    const ThreadStatePtr thread = emuenv.kernel.get_thread(thread_id);
+    if (!thread)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
     SceInt32 result;
-    if (const EventRef event = emuenv.kernel.objects.find<Event>(event_id))
+    if (const EventRef event = find_event(emuenv, thread_id, event_id))
         result = event->wait(*thread, bit_pattern, pattern_copy, data_copy, timeout_copy, callbacks);
     else
         result = RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_EVENT_ID);
@@ -95,6 +159,11 @@ SceInt32 wait_event(EmuEnvState &emuenv, const char *export_name, SceUID thread_
     if (timeout)
         *timeout = time_left;
     return result;
+}
+
+static bool uses_legacy_event_flag_uid_rules(EmuEnvState &emuenv, MemState &mem) {
+    const SceProcessParam *param = emuenv.kernel.get_process_param(mem).get(mem);
+    return param && param->magic == '2PSP' && param->version != 0 && event_flag_legacy_uid_rules(param->fw_version);
 }
 
 // Waits on an event flag.
@@ -133,25 +202,25 @@ static bool is_unreadable(const MemState &mem, Ptr<T> opt) {
 
 EXPORT(int, __sceKernelCreateLwMutex, Ptr<SceKernelLwMutexWork> workarea, const char *name, unsigned int attr, Ptr<SceKernelCreateLwMutex_opt> opt) {
     TRACY_FUNC(__sceKernelCreateLwMutex, workarea, name, attr, opt);
-    const Ptr<SceKernelLwMutexOptParam> opt_param = opt.get(emuenv.mem)->opt_param;
-    if (is_unreadable(emuenv.mem, opt_param))
-        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
-    if (!workarea)
+    const ThreadStatePtr thread = emuenv.kernel.get_thread(thread_id);
+    if (!thread)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
+    MemState &mem = thread->cpu->mem;
+    if (!is_valid_addr_len(mem, workarea.address(), sizeof(SceKernelLwMutexWork))
+        || !opt || !is_valid_addr_len(mem, opt.address(), sizeof(SceKernelCreateLwMutex_opt)))
         return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_ADDR);
-    if (workarea.address() % 8)
-        return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_ALIGNMENT);
-    const int init_count = opt.get(emuenv.mem)->init_count;
-    if (const SceInt32 error = LwMutex::check_create(name, attr, init_count, opt_param.get(emuenv.mem)))
+    const SceKernelCreateLwMutex_opt *options = opt.get(mem);
+    const Ptr<SceKernelLwMutexOptParam> opt_param = options->opt_param;
+    if (is_unreadable(mem, opt_param))
+        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
+    const int init_count = options->init_count;
+    if (const SceInt32 error = LwMutex::check_create(name, attr, init_count, opt_param.get(mem)))
         return RET_ERROR(error);
 
-    if (!is_valid_addr_len(emuenv.mem, workarea.address(), sizeof(SceKernelLwMutexWork)))
-        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
-
-    const auto mutex = Ref<LwMutex>::make(attr, name, init_count, workarea);
+    const auto mutex = Ref<LwMutex>::make(attr, name, init_count, workarea, &mem, thread_id);
     const SceUID uid = emuenv.kernel.objects.add(mutex, emuenv.kernel.get_next_uid());
-    // The whole work area is written, with the creator as the owner of a count above 0
     const SceKernelLwMutexWork work = { .owner = init_count ? static_cast<std::uint32_t>(thread_id) : 0, .waitCount = 0, .lockCount = static_cast<std::uint32_t>(init_count), .attr = attr, .uid = uid, .unknown1 = {} };
-    if (!copy_out(emuenv.mem, workarea, work)) {
+    if (!write_guest_memory(mem, workarea.address(), &work, sizeof(work))) {
         emuenv.kernel.objects.remove<LwMutex>(uid, thread_id);
         return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
     }
@@ -160,10 +229,7 @@ EXPORT(int, __sceKernelCreateLwMutex, Ptr<SceKernelLwMutexWork> workarea, const 
 
 EXPORT(SceInt32, _sceKernelCancelEvent, SceUID eventId, SceUInt32 *pNumWaitThreads) {
     TRACY_FUNC(_sceKernelCancelEvent, eventId, pNumWaitThreads);
-    // The count reads 0 if the cancel fails
-    if (pNumWaitThreads)
-        *pNumWaitThreads = 0;
-    const EventRef event = emuenv.kernel.objects.find<Event>(eventId);
+    const EventRef event = find_event(emuenv, thread_id, eventId);
     if (!event)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_EVENT_ID);
     const SceInt32 result = event->cancel(pNumWaitThreads);
@@ -171,15 +237,21 @@ EXPORT(SceInt32, _sceKernelCancelEvent, SceUID eventId, SceUInt32 *pNumWaitThrea
     return result == SCE_KERNEL_ERROR_UNKNOWN_TIMER_ID ? SCE_KERNEL_ERROR_UNKNOWN_EVENT_ID : result;
 }
 
-EXPORT(SceInt32, _sceKernelCancelEventFlag, SceUID event_id, SceUInt pattern, SceUInt32 *num_wait_thread) {
+EXPORT(SceInt32, _sceKernelCancelEventFlag, SceUID event_id, SceUInt pattern, Ptr<SceUInt32> num_wait_thread) {
     TRACY_FUNC(_sceKernelCancelEventFlag, event_id, pattern, num_wait_thread);
+    const ThreadStatePtr caller = emuenv.kernel.get_thread(thread_id);
+    if (!caller)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
+    SceUInt32 *num_wait_threads = num_wait_thread.get(caller->cpu->mem);
+    if (num_wait_thread && !num_wait_threads)
+        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
     // The count reads 0 if the cancel fails
-    if (num_wait_thread)
-        *num_wait_thread = 0;
+    if (num_wait_threads)
+        *num_wait_threads = 0;
     const EventFlagRef event = emuenv.kernel.objects.find<EventFlag>(event_id);
     if (!event)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_EVF_ID);
-    return event->cancel(pattern, num_wait_thread);
+    return event->cancel(pattern, num_wait_threads);
 }
 
 EXPORT(SceInt32, _sceKernelCancelEventWithSetPattern, SceUID eventId, SceUInt32 setPattern, Ptr<SceKernelCancelEventWithSetPattern_opt> pOpt) {
@@ -191,7 +263,7 @@ EXPORT(SceInt32, _sceKernelCancelEventWithSetPattern, SceUID eventId, SceUInt32 
     // The count reads 0 if the cancel fails
     if (num_wait_threads)
         *num_wait_threads = 0;
-    const EventRef event = emuenv.kernel.objects.find<Event>(eventId);
+    const EventRef event = find_event(emuenv, thread_id, eventId);
     if (!event)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_EVENT_ID);
     return event->cancel(setPattern, opt->userData, num_wait_threads);
@@ -215,10 +287,13 @@ EXPORT(SceInt32, _sceKernelCancelMutex, SceUID mutexId, SceInt32 newCount, SceUI
     // The count reads 0 if the cancel fails
     if (pNumWaitThreads)
         *pNumWaitThreads = 0;
-    const MutexRef mutex = emuenv.kernel.objects.find<HeavyMutex>(mutexId);
+    const ThreadStatePtr thread = emuenv.kernel.get_thread(thread_id);
+    if (!thread)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
+    const MutexRef mutex = threadmgr::find_heavy_mutex(emuenv.kernel, *thread, mutexId);
     if (!mutex)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_MUTEX_ID);
-    return mutex->cancel(*emuenv.kernel.get_thread(thread_id), newCount, pNumWaitThreads);
+    return mutex->cancel(*thread, newCount, pNumWaitThreads);
 }
 
 EXPORT(SceInt32, _sceKernelCancelRWLock, SceUID rwLockId, SceUInt32 *pNumReadWaitThreads, SceUInt32 *pNumWriteWaitThreads, SceInt32 flag) {
@@ -245,7 +320,10 @@ EXPORT(int, _sceKernelCancelSema, SceUID semaId, SceInt32 setCount, SceUInt32 *p
     // The count reads 0 if the cancel fails
     if (pNumWaitThreads)
         *pNumWaitThreads = 0;
-    const SemaphoreRef semaphore = emuenv.kernel.objects.find<Semaphore>(semaId);
+    const ThreadStatePtr caller = emuenv.kernel.get_thread(thread_id);
+    if (!caller)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
+    const SemaphoreRef semaphore = threadmgr::find_semaphore(emuenv.kernel, *caller, semaId);
     if (!semaphore)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_SEMA_ID);
     return semaphore->cancel(setCount, pNumWaitThreads);
@@ -256,7 +334,7 @@ EXPORT(SceInt32, _sceKernelCancelTimer, SceUID timerId, SceUInt32 *pNumWaitThrea
     // The count reads 0 if the cancel fails
     if (pNumWaitThreads)
         *pNumWaitThreads = 0;
-    const TimerRef timer = emuenv.kernel.objects.find<Timer>(timerId);
+    const TimerRef timer = find_process_timer(emuenv, thread_id, timerId);
     if (!timer)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_TIMER_ID);
     return timer->cancel(pNumWaitThreads);
@@ -266,11 +344,14 @@ EXPORT(SceUID, _sceKernelCreateCond, const char *pName, SceUInt32 attr, SceUID m
     TRACY_FUNC(_sceKernelCreateCond, pName, attr, mutexId, pOptParam);
     if (const SceInt32 error = Condvar::check_create(pName, attr))
         return RET_ERROR(error);
-    const MutexRef mutex = emuenv.kernel.objects.find<HeavyMutex>(mutexId);
+    const ThreadStatePtr thread = emuenv.kernel.get_thread(thread_id);
+    if (!thread)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
+    const MutexRef mutex = threadmgr::find_heavy_mutex(emuenv.kernel, *thread, mutexId);
     if (!mutex)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_MUTEX_ID);
 
-    const auto condvar = Ref<HeavyCond>::make(attr, pName, mutex);
+    const auto condvar = Ref<HeavyCond>::make(attr, pName, mutex, &thread->cpu->mem, thread_id);
     if (!mutex->add_condition(*condvar))
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_MUTEX_ID);
     return emuenv.kernel.objects.add(condvar, emuenv.kernel.get_next_uid());
@@ -278,35 +359,50 @@ EXPORT(SceUID, _sceKernelCreateCond, const char *pName, SceUInt32 attr, SceUID m
 
 EXPORT(SceUID, _sceKernelCreateEventFlag, const char *pName, SceUInt32 attr, SceUInt32 initPattern, Ptr<const SceKernelEventFlagOptParam> pOptParam) {
     TRACY_FUNC(_sceKernelCreateEventFlag, pName, attr, initPattern, pOptParam);
+    const bool is_registry_mgr = pName && std::string_view(pName) == "SceRegMgr";
     if (is_unreadable(emuenv.mem, pOptParam))
         return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
-    if (const SceInt32 error = EventFlag::check_create(pName, attr, pOptParam.get(emuenv.mem)))
+    if (const SceInt32 error = EventFlag::check_create(pName, attr, pOptParam.get(emuenv.mem))) {
+        if (is_registry_mgr)
+            LOG_WARN("SceRegMgr event flag creation failed: {}", log_hex(error));
         return RET_ERROR(error);
+    }
 
     const auto event = Ref<EventFlag>::make(attr, pName, initPattern);
-    return emuenv.kernel.objects.add(event, emuenv.kernel.get_next_uid());
+    const SceUID result = emuenv.kernel.objects.add(event, emuenv.kernel.get_next_uid());
+    if (is_registry_mgr)
+        LOG_WARN("SceRegMgr event flag creation returned {}", log_hex(result));
+    return result;
 }
 
 EXPORT(int, _sceKernelCreateLwCond, Ptr<SceKernelLwCondWork> workarea, const char *name, SceUInt attr, Ptr<SceKernelCreateLwCond_opt> opt) {
     TRACY_FUNC(_sceKernelCreateLwCond, workarea, name, attr, opt);
-    const Ptr<SceKernelLwMutexWork> mutex_work = opt.get(emuenv.mem)->workarea_mutex;
-    if (!workarea || !mutex_work)
+    const ThreadStatePtr thread = emuenv.kernel.get_thread(thread_id);
+    if (!thread)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
+    MemState &mem = thread->cpu->mem;
+    if (!workarea || !is_valid_addr_len(mem, workarea.address(), sizeof(SceKernelLwCondWork))
+        || !opt || !is_valid_addr_len(mem, opt.address(), sizeof(SceKernelCreateLwCond_opt)))
         return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_ADDR);
-    const auto assoc_mutex_uid = mutex_work.get(emuenv.mem)->uid;
+    const SceKernelCreateLwCond_opt *options = opt.get(mem);
+    if (!options->workarea_mutex || !is_valid_addr_len(mem, options->workarea_mutex.address(), sizeof(SceKernelLwMutexWork)))
+        return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_ADDR);
+    if (options->opt_param && !is_valid_addr(mem, options->opt_param.address()))
+        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
 
     if (const SceInt32 error = Condvar::check_create(name, attr))
         return RET_ERROR(error);
-    const Ref<LwMutex> mutex = emuenv.kernel.objects.find<LwMutex>(assoc_mutex_uid);
+    const auto mutex = threadmgr::find_lw_mutex(emuenv.kernel, *thread, options->workarea_mutex);
     if (!mutex)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_LW_MUTEX_ID);
 
-    const auto condvar = Ref<LwCond>::make(attr, name, mutex, workarea);
+    const auto condvar = Ref<LwCond>::make(attr, name, mutex, workarea, &mem, thread_id);
     if (!mutex->add_condition(*condvar))
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_LW_MUTEX_ID);
-    SceKernelLwCondWork *work = workarea.get(emuenv.mem);
+    SceKernelLwCondWork *work = workarea.get(mem);
     *work = {};
     work->uid = emuenv.kernel.objects.add(condvar, emuenv.kernel.get_next_uid());
-    work->lwMutexUid = assoc_mutex_uid;
+    work->lwMutexUid = mutex->uid;
     return SCE_KERNEL_OK;
 }
 
@@ -328,12 +424,30 @@ static int resolve_priority(int priority, const ThreadState &caller) {
 
 EXPORT(int, _sceKernelCreateMutex, const char *name, SceUInt attr, int init_count, Ptr<SceKernelMutexOptParam> opt_param) {
     TRACY_FUNC(_sceKernelCreateMutex, name, attr, init_count, opt_param);
-    if (is_unreadable(emuenv.mem, opt_param))
-        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
-    const SceKernelMutexOptParam *opt = opt_param.get(emuenv.mem);
-    if (const SceInt32 error = Mutex::check_create(name, attr, init_count, opt, false))
+    const bool is_registry_mgr = name && std::string_view(name) == "SceRegMgr";
+    const ThreadStatePtr thread = emuenv.kernel.get_thread(thread_id);
+    if (!thread)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
+    MemState &mem = thread->cpu->mem;
+    const bool secondary = !emuenv.kernel.is_primary_address_space(mem);
+    SceKernelMutexOptParam options{};
+    const SceKernelMutexOptParam *opt = nullptr;
+    if (opt_param) {
+        if (secondary) {
+            if (!threadmgr::copy_sync_guest_bytes(mem, opt_param.address(), &options, sizeof(options), false))
+                return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
+            opt = &options;
+        } else {
+            if (!is_valid_addr_len(mem, opt_param.address(), sizeof(options)))
+                return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
+            opt = opt_param.get(mem);
+        }
+    }
+    if (const SceInt32 error = Mutex::check_create(name, attr, init_count, opt, false)) {
+        if (is_registry_mgr)
+            LOG_WARN("SceRegMgr mutex creation failed: {}", log_hex(error));
         return RET_ERROR(error);
-    const ThreadStateRef thread = emuenv.kernel.get_thread(thread_id);
+    }
     int ceiling = SCE_KERNEL_LOWEST_PRIORITY_KERNEL;
     if (attr & SCE_KERNEL_MUTEX_ATTR_CEILING) {
         ceiling = resolve_priority(opt->ceilingPriority, *thread);
@@ -342,8 +456,11 @@ EXPORT(int, _sceKernelCreateMutex, const char *name, SceUInt attr, int init_coun
             return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_PRIORITY);
     }
 
-    const auto mutex = Ref<HeavyMutex>::make(attr, name, init_count, thread, ceiling);
-    return emuenv.kernel.objects.add(mutex, emuenv.kernel.get_next_uid());
+    const auto mutex = Ref<HeavyMutex>::make(attr, name, init_count, thread, ceiling, secondary ? &mem : nullptr);
+    const SceUID result = emuenv.kernel.objects.add(mutex, emuenv.kernel.get_next_uid());
+    if (is_registry_mgr)
+        LOG_WARN("SceRegMgr mutex creation returned {}", log_hex(result));
+    return result;
 }
 
 EXPORT(SceUID, _sceKernelCreateRWLock, const char *name, SceUInt32 attr, SceKernelMutexOptParam *opt_param) {
@@ -357,14 +474,32 @@ EXPORT(SceUID, _sceKernelCreateRWLock, const char *name, SceUInt32 attr, SceKern
 
 EXPORT(int, _sceKernelCreateSema, const char *name, SceUInt attr, int initVal, Ptr<SceKernelCreateSema_opt> opt) {
     TRACY_FUNC(_sceKernelCreateSema, name, attr, initVal, opt);
-    const SceInt32 max_val = opt.get(emuenv.mem)->maxVal;
-    const Ptr<SceKernelSemaOptParam> option = opt.get(emuenv.mem)->option;
-    if (is_unreadable(emuenv.mem, option))
-        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
-    if (const SceInt32 error = Semaphore::check_create(name, attr, initVal, max_val, option.get(emuenv.mem)))
+    const ThreadStatePtr thread = emuenv.kernel.get_thread(thread_id);
+    if (!thread)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
+    MemState &mem = thread->cpu->mem;
+    SceKernelCreateSema_opt options{};
+    if (!opt || !threadmgr::copy_sync_guest_bytes(mem, opt.address(), &options, sizeof(options), false))
+        return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_ADDR);
+    const SceInt32 max_val = options.maxVal;
+    const Ptr<SceKernelSemaOptParam> option_ptr = options.option;
+    SceKernelSemaOptParam option_copy{};
+    const SceKernelSemaOptParam *option = nullptr;
+    if (option_ptr) {
+        if (emuenv.kernel.is_primary_address_space(mem)) {
+            if (is_unreadable(mem, option_ptr))
+                return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
+            option = option_ptr.get(mem);
+        } else {
+            if (!threadmgr::copy_sync_guest_bytes(mem, option_ptr.address(), &option_copy, sizeof(option_copy), false))
+                return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
+            option = &option_copy;
+        }
+    }
+    if (const SceInt32 error = Semaphore::check_create(name, attr, initVal, max_val, option))
         return RET_ERROR(error);
 
-    const auto semaphore = Ref<Semaphore>::make(attr, name, initVal, max_val);
+    const auto semaphore = Ref<Semaphore>::make(attr, name, initVal, max_val, emuenv.kernel.is_primary_address_space(mem) ? nullptr : &mem, thread_id);
     return emuenv.kernel.objects.add(semaphore, emuenv.kernel.get_next_uid());
 }
 
@@ -380,41 +515,67 @@ EXPORT(SceUID, _sceKernelCreateSimpleEvent, const char *name, SceUInt32 attr, Sc
     if (const SceInt32 error = SimpleEvent::check_create(name, attr, init_pattern, pOptParam.get(emuenv.mem)))
         return RET_ERROR(error);
 
-    const auto event = Ref<SimpleEvent>::make(attr, name, init_pattern, thread_id);
+    const auto pid = emuenv.kernel.get_thread_process_id(thread_id);
+    if (!pid)
+        return RET_ERROR(SCE_KERNEL_ERROR_ERROR);
+    const auto event = Ref<SimpleEvent>::make(attr, name, init_pattern, thread_id, *pid);
     return emuenv.kernel.objects.add(event, emuenv.kernel.get_next_uid());
 }
 
 EXPORT(int, _sceKernelCreateTimer, const char *name, SceUInt32 attr, Ptr<const uint32_t> opt_params) {
     TRACY_FUNC(_sceKernelCreateTimer, name, attr, opt_params);
-    if (is_unreadable(emuenv.mem, opt_params))
+    const ThreadStatePtr caller = emuenv.kernel.get_thread(thread_id);
+    if (!caller)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
+    if (!name)
+        return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_ADDR);
+    std::array<char, SCE_UID_NAMELEN + 1> name_copy{};
+    const int name_length = copy_guest_string(caller->cpu->mem, Ptr<const char>(name, caller->cpu->mem), name_copy);
+    if (name_length < 0)
         return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
-    if (const SceInt32 error = Timer::check_create(name, attr))
+    if ((attr & SCE_KERNEL_ATTR_OPENABLE) && name_length > SCE_UID_NAMELEN)
+        return RET_ERROR(SCE_KERNEL_ERROR_UID_NAME_TOO_LONG);
+    if (const SceInt32 error = Waitable::check_name(name_copy.data(), attr))
+        return RET_ERROR(error);
+    if (is_unreadable(caller->cpu->mem, opt_params))
+        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
+    if (const SceInt32 error = Timer::check_create(name_copy.data(), attr))
         return RET_ERROR(error);
 
-    const auto timer = Ref<Timer>::make(emuenv.kernel.timers, attr, name, thread_id);
+    const auto pid = emuenv.kernel.get_thread_process_id(thread_id);
+    if (!pid)
+        return RET_ERROR(SCE_KERNEL_ERROR_ERROR);
+    const auto timer = Ref<Timer>::make(emuenv.kernel.timers, attr, name_copy.data(), thread_id, *pid);
     return emuenv.kernel.objects.add(timer, emuenv.kernel.get_next_uid());
 }
 
 EXPORT(int, _sceKernelDeleteLwCond, Ptr<SceKernelLwCondWork> workarea) {
     TRACY_FUNC(_sceKernelDeleteLwCond, workarea);
-    SceUID lightweight_condition_id = workarea.get(emuenv.mem)->uid;
+    const ThreadStatePtr thread = emuenv.kernel.get_thread(thread_id);
+    if (!thread)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
+    const auto condition = threadmgr::find_lw_cond(emuenv.kernel, *thread, workarea);
+    if (!condition)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_LW_COND_ID);
+    SceKernelLwCondWork *work = workarea.get(thread->cpu->mem);
+    const SceUID lightweight_condition_id = condition->uid;
 
     if (!emuenv.kernel.objects.remove<LwCond>(lightweight_condition_id, thread_id))
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_LW_COND_ID);
 
-    workarea.get(emuenv.mem)->uid = SCE_UID_INVALID_UID;
-    workarea.get(emuenv.mem)->lwMutexUid = SCE_UID_INVALID_UID;
+    work->uid = SCE_UID_INVALID_UID;
+    work->lwMutexUid = SCE_UID_INVALID_UID;
     return SCE_KERNEL_OK;
 }
 
 // Finds the lightweight mutex of a work area by the UID in it, or returns why a kernel call can't
-static SceInt32 find_lw_mutex(EmuEnvState &emuenv, Ptr<SceKernelLwMutexWork> workarea, Ref<LwMutex> &mutex) {
+static SceInt32 find_lw_mutex(EmuEnvState &emuenv, MemState &mem, Ptr<SceKernelLwMutexWork> workarea, Ref<LwMutex> &mutex) {
     if (!workarea)
         return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
-    if (!is_valid_addr_len(emuenv.mem, workarea.address(), sizeof(SceKernelLwMutexWork)))
+    if (!is_valid_addr_len(mem, workarea.address(), sizeof(SceKernelLwMutexWork)))
         return SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS;
-    mutex = emuenv.kernel.objects.find<LwMutex>(workarea.get(emuenv.mem)->uid);
-    if (!mutex)
+    mutex = emuenv.kernel.objects.find<LwMutex>(workarea.get(mem)->uid);
+    if (!mutex || mutex->address_space != &mem)
         return SCE_KERNEL_ERROR_UNKNOWN_LW_MUTEX_ID;
     // A copy of the work area names the mutex but isn't its work area
     if (mutex->workarea != workarea)
@@ -424,8 +585,11 @@ static SceInt32 find_lw_mutex(EmuEnvState &emuenv, Ptr<SceKernelLwMutexWork> wor
 
 EXPORT(int, _sceKernelDeleteLwMutex, Ptr<SceKernelLwMutexWork> workarea) {
     TRACY_FUNC(_sceKernelDeleteLwMutex, workarea);
+    const ThreadStatePtr thread = emuenv.kernel.get_thread(thread_id);
+    if (!thread)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
     Ref<LwMutex> mutex;
-    if (const SceInt32 error = find_lw_mutex(emuenv, workarea, mutex))
+    if (const SceInt32 error = find_lw_mutex(emuenv, thread->cpu->mem, workarea, mutex))
         return RET_ERROR(error);
     if (!emuenv.kernel.objects.remove<LwMutex>(mutex->uid, thread_id))
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_LW_MUTEX_ID);
@@ -449,7 +613,7 @@ EXPORT(SceInt32, _sceKernelGetCallbackInfo, SceUID callbackId, SceKernelCallback
     const CallbackRef cb = emuenv.kernel.objects.find<Callback>(callbackId);
     if (!cb)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_CALLBACK_ID);
-    const ThreadStateRef owner = emuenv.kernel.get_thread(cb->thread_id);
+    const ThreadStatePtr owner = emuenv.kernel.get_thread(cb->thread_id);
     if (!owner)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
 
@@ -476,12 +640,15 @@ EXPORT(SceInt32, _sceKernelGetCallbackInfo, SceUID callbackId, SceKernelCallback
 
 EXPORT(SceInt32, _sceKernelGetCondInfo, SceUID condId, Ptr<SceKernelCondInfo> pInfo) {
     TRACY_FUNC(_sceKernelGetCondInfo, condId, pInfo);
-    const Ref<HeavyCond> condvar = emuenv.kernel.objects.find<HeavyCond>(condId);
+    const ThreadStatePtr caller = emuenv.kernel.get_thread(thread_id);
+    if (!caller)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
+    const auto condvar = threadmgr::find_process_sync_object<HeavyCond>(emuenv.kernel, *caller, condId);
     SceKernelCondInfo full;
     if (!condvar || condvar->info(full) != SCE_KERNEL_OK)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_COND_ID);
 
-    SceKernelCondInfo *info = pInfo.get(emuenv.mem);
+    SceKernelCondInfo *info = pInfo.get(caller->cpu->mem);
     if (!info)
         return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_ADDR);
 
@@ -495,18 +662,24 @@ EXPORT(SceInt32, _sceKernelGetCondInfo, SceUID condId, Ptr<SceKernelCondInfo> pI
 
 EXPORT(SceInt32, _sceKernelGetEventFlagInfo, SceUID evfId, Ptr<SceKernelEventFlagInfo> pInfo) {
     TRACY_FUNC(_sceKernelGetEventFlagInfo, evfId, pInfo);
-    const EventFlagRef eventflag = emuenv.kernel.objects.find<EventFlag>(evfId);
+    const ThreadStatePtr caller = emuenv.kernel.get_thread(thread_id);
+    if (!caller)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
+    const auto [eventflag, opened] = emuenv.kernel.objects.find_event_flag_reference<EventFlag>(evfId);
     SceKernelEventFlagInfo full;
     if (!eventflag || eventflag->info(full) != SCE_KERNEL_OK)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_EVF_ID);
 
-    SceKernelEventFlagInfo *info = pInfo.get(emuenv.mem);
+    SceKernelEventFlagInfo *info = pInfo.get(caller->cpu->mem);
     if (!info)
         return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_ADDR);
 
     if (info->size > sizeof(*info))
         return RET_ERROR(SCE_KERNEL_ERROR_NO_MEMORY);
 
+    full.evfId = evfId;
+    if (opened)
+        full.attr |= 0x00080000U;
     write_info(info, full);
 
     return SCE_KERNEL_OK;
@@ -514,12 +687,15 @@ EXPORT(SceInt32, _sceKernelGetEventFlagInfo, SceUID evfId, Ptr<SceKernelEventFla
 
 EXPORT(SceInt32, _sceKernelGetEventInfo, SceUID eventId, Ptr<SceKernelEventInfo> pInfo) {
     TRACY_FUNC(_sceKernelGetEventInfo, eventId, pInfo);
+    const ThreadStatePtr caller = emuenv.kernel.get_thread(thread_id);
+    if (!caller)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
     SceKernelEventInfo full;
-    const EventRef event = emuenv.kernel.objects.find<Event>(eventId);
+    const EventRef event = find_event(emuenv, thread_id, eventId);
     if (!event || event->info(full) != SCE_KERNEL_OK)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_EVENT_ID);
 
-    SceKernelEventInfo *info = pInfo.get(emuenv.mem);
+    SceKernelEventInfo *info = pInfo.get(caller->cpu->mem);
     if (!info)
         return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_ADDR);
 
@@ -533,10 +709,7 @@ EXPORT(SceInt32, _sceKernelGetEventInfo, SceUID eventId, Ptr<SceKernelEventInfo>
 
 EXPORT(SceInt32, _sceKernelGetEventPattern, SceUID event_id, SceUInt32 *get_pattern) {
     TRACY_FUNC(_sceKernelGetEventPattern, event_id, get_pattern);
-    // The pattern reads 0 if the call fails
-    if (get_pattern)
-        *get_pattern = 0;
-    const EventRef event = emuenv.kernel.objects.find<Event>(event_id);
+    const EventRef event = find_event(emuenv, thread_id, event_id);
     SceUInt32 pattern;
     if (!event || event->get_pattern(pattern) != SCE_KERNEL_OK)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_EVENT_ID);
@@ -549,15 +722,16 @@ EXPORT(SceInt32, _sceKernelGetEventPattern, SceUID event_id, SceUInt32 *get_patt
 
 EXPORT(SceInt32, _sceKernelGetLwCondInfo, Ptr<SceKernelLwCondWork> workarea, Ptr<SceKernelLwCondInfo> pInfo) {
     TRACY_FUNC(_sceKernelGetLwCondInfo, workarea, pInfo);
-    const SceKernelLwCondWork *work = workarea.get(emuenv.mem);
-    if (!work)
-        return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_ADDR);
-    const Ref<LwCond> condvar = emuenv.kernel.objects.find<LwCond>(work->uid);
+    const ThreadStatePtr caller = emuenv.kernel.get_thread(thread_id);
+    if (!caller)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
+    MemState &mem = caller->cpu->mem;
+    const auto condvar = threadmgr::find_lw_cond(emuenv.kernel, *caller, workarea);
     SceKernelLwCondInfo full;
     if (!condvar || condvar->info(full) != SCE_KERNEL_OK)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_LW_COND_ID);
 
-    SceKernelLwCondInfo *info = pInfo.get(emuenv.mem);
+    SceKernelLwCondInfo *info = pInfo.get(mem);
     if (!info)
         return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_ADDR);
     if (info->size > sizeof(*info))
@@ -565,20 +739,23 @@ EXPORT(SceInt32, _sceKernelGetLwCondInfo, Ptr<SceKernelLwCondWork> workarea, Ptr
 
     write_info(info, full);
     // The UID from the work area, whatever size the game asked for
-    info->uid = work->uid;
+    info->uid = condvar->uid;
     return SCE_KERNEL_OK;
 }
 
 EXPORT(SceInt32, _sceKernelGetLwCondInfoById, SceUID lwCondId, Ptr<SceKernelLwCondInfo> pInfo, const SceSize *size) {
     TRACY_FUNC(_sceKernelGetLwCondInfoById, lwCondId, pInfo, size);
+    const ThreadStatePtr caller = emuenv.kernel.get_thread(thread_id);
+    if (!caller)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
     if (!size)
         return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_ADDR);
-    SceKernelLwCondInfo *info = pInfo.get(emuenv.mem);
+    SceKernelLwCondInfo *info = pInfo.get(caller->cpu->mem);
     if (info && *size > sizeof(*info))
         return RET_ERROR(SCE_KERNEL_ERROR_NO_MEMORY);
     const Ref<LwCond> condvar = emuenv.kernel.objects.find<LwCond>(lwCondId);
     SceKernelLwCondInfo full;
-    if (!condvar || condvar->info(full) != SCE_KERNEL_OK)
+    if (!condvar || condvar->address_space != &caller->cpu->mem || condvar->info(full) != SCE_KERNEL_OK)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_LW_COND_ID);
     if (!info)
         return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_ADDR);
@@ -589,15 +766,18 @@ EXPORT(SceInt32, _sceKernelGetLwCondInfoById, SceUID lwCondId, Ptr<SceKernelLwCo
 
 EXPORT(int, _sceKernelGetLwMutexInfoById, SceUID lightweight_mutex_id, Ptr<SceKernelLwMutexInfo> info, SceSize size) {
     TRACY_FUNC(_sceKernelGetLwMutexInfoById, lightweight_mutex_id, info, size);
+    const ThreadStatePtr caller = emuenv.kernel.get_thread(thread_id);
+    if (!caller)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
     const Ref<LwMutex> mutex = emuenv.kernel.objects.find<LwMutex>(lightweight_mutex_id);
-    if (!mutex)
+    if (!mutex || mutex->address_space != &caller->cpu->mem)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_LW_MUTEX_ID);
     // A work area that can't be read leaves the guest's struct as it was
     SceKernelLwMutexInfo full;
-    if (const SceInt32 error = mutex->info(emuenv.mem, full))
+    if (const SceInt32 error = mutex->info(caller->cpu->mem, full))
         return RET_ERROR(error);
 
-    SceKernelLwMutexInfo *info_data = info.get(emuenv.mem);
+    SceKernelLwMutexInfo *info_data = info.get(caller->cpu->mem);
     if (!info_data)
         return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_ADDR);
     if (info_data->size > sizeof(*info_data))
@@ -657,12 +837,26 @@ EXPORT(int, _sceKernelGetRWLockInfo, SceUID rwlockId, SceKernelRWLockInfo *info)
 
 EXPORT(SceInt32, _sceKernelGetSemaInfo, SceUID semaId, Ptr<SceKernelSemaInfo> pInfo) {
     TRACY_FUNC(_sceKernelGetSemaInfo, semaId, pInfo);
-    const SemaphoreRef semaphore = emuenv.kernel.objects.find<Semaphore>(semaId);
+    const ThreadStatePtr caller = emuenv.kernel.get_thread(thread_id);
+    if (!caller)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
+    const SemaphoreRef semaphore = threadmgr::find_semaphore(emuenv.kernel, *caller, semaId);
     SceKernelSemaInfo full;
     if (!semaphore || semaphore->info(full) != SCE_KERNEL_OK)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_SEMA_ID);
 
-    SceKernelSemaInfo *info = pInfo.get(emuenv.mem);
+    if (!emuenv.kernel.is_primary_address_space(caller->cpu->mem)) {
+        SceSize size = 0;
+        if (!pInfo || !threadmgr::copy_sync_guest_bytes(caller->cpu->mem, pInfo.address(), &size, sizeof(size), false))
+            return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_ADDR);
+        if (size > sizeof(full))
+            return RET_ERROR(SCE_KERNEL_ERROR_NO_MEMORY);
+        full.size = sizeof(full);
+        if (!threadmgr::copy_sync_guest_bytes(caller->cpu->mem, pInfo.address(), &full, size, true))
+            return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_ADDR);
+        return SCE_KERNEL_OK;
+    }
+    SceKernelSemaInfo *info = pInfo.get(caller->cpu->mem);
     if (!info)
         return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_ADDR);
 
@@ -718,7 +912,7 @@ static int vm_block_words_error(const SceKernelThreadCpuRegisterInfo *cpu, const
 }
 
 // Finds the VM thread a ForVM call acts on. Returns 0 or the error.
-static int vm_thread(EmuEnvState &emuenv, SceUID target_id, ThreadStateRef &thread) {
+static int vm_thread(EmuEnvState &emuenv, SceUID target_id, ThreadStatePtr &thread) {
     thread = emuenv.kernel.get_thread(target_id);
     if (!thread)
         return SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID;
@@ -728,7 +922,7 @@ static int vm_thread(EmuEnvState &emuenv, SceUID target_id, ThreadStateRef &thre
 }
 
 // Finds the thread a ForVM suspend or resume acts on, which may not be the caller. Returns 0 or the error.
-static int vm_target(EmuEnvState &emuenv, SceUID thread_id, SceUID target_id, ThreadStateRef &thread) {
+static int vm_target(EmuEnvState &emuenv, SceUID thread_id, SceUID target_id, ThreadStatePtr &thread) {
     if (target_id == thread_id)
         return SCE_KERNEL_ERROR_ILLEGAL_THREAD_ID;
     return vm_thread(emuenv, target_id, thread);
@@ -736,18 +930,22 @@ static int vm_target(EmuEnvState &emuenv, SceUID thread_id, SceUID target_id, Th
 
 EXPORT(int, _sceKernelGetThreadContextForVM, SceUID threadId, Ptr<SceKernelThreadCpuRegisterInfo> pCpuRegisterInfo, Ptr<SceKernelThreadVfpRegisterInfo> pVfpRegisterInfo) {
     TRACY_FUNC(_sceKernelGetThreadContextForVM, threadId, pCpuRegisterInfo, pVfpRegisterInfo);
-    if (const int error = vm_block_copy_error(emuenv.mem, pCpuRegisterInfo))
-        return RET_ERROR(error);
-    if (const int error = vm_block_copy_error(emuenv.mem, pVfpRegisterInfo))
-        return RET_ERROR(error);
-    SceKernelThreadCpuRegisterInfo *infoCpu = pCpuRegisterInfo.get(emuenv.mem);
-    SceKernelThreadVfpRegisterInfo *infoVfp = pVfpRegisterInfo.get(emuenv.mem);
-    if (const int error = vm_uid_error(emuenv, thread_id, threadId))
-        return RET_ERROR(error);
-    if (const int error = vm_block_words_error(infoCpu, infoVfp))
-        return RET_ERROR(error);
-    ThreadStateRef thread;
-    if (const int error = vm_thread(emuenv, threadId, thread))
+    const ThreadStatePtr caller = emuenv.kernel.get_thread(thread_id);
+    if (!caller)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
+    SceKernelThreadCpuRegisterInfo *infoCpu = pCpuRegisterInfo.get(caller->cpu->mem);
+    SceKernelThreadVfpRegisterInfo *infoVfp = pVfpRegisterInfo.get(caller->cpu->mem);
+    if (infoCpu) {
+        if (infoCpu->size > sizeof(*infoCpu))
+            return RET_ERROR(SCE_KERNEL_ERROR_NO_MEMORY);
+    }
+    if (infoVfp) {
+        if (infoVfp->size > sizeof(*infoVfp))
+            return RET_ERROR(SCE_KERNEL_ERROR_NO_MEMORY);
+    }
+
+    ThreadStatePtr thread;
+    if (const int error = vm_target(emuenv, thread_id, threadId, thread))
         return RET_ERROR(error);
 
     if (const SceInt32 error = thread->get_vm_context(infoCpu, infoVfp))
@@ -757,12 +955,18 @@ EXPORT(int, _sceKernelGetThreadContextForVM, SceUID threadId, Ptr<SceKernelThrea
 
 EXPORT(SceInt32, _sceKernelGetThreadCpuAffinityMask, SceUID thid) {
     TRACY_FUNC(_sceKernelGetThreadCpuAffinityMask, thid);
-    const ThreadStateRef thread = emuenv.kernel.get_thread(thid ? thid : thread_id);
+    const ThreadStatePtr thread = emuenv.kernel.get_thread(thid ? thid : thread_id);
 
     if (!thread)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
 
-    return thread->info().currentCpuAffinityMask;
+    const ThreadStatePtr caller = emuenv.kernel.get_thread(thread_id);
+    if (!caller || (!emuenv.kernel.is_primary_address_space(caller->cpu->mem) && &caller->cpu->mem != &thread->cpu->mem))
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
+    const auto info = thread->info();
+    if (!info)
+        return RET_ERROR(SCE_KERNEL_ERROR_ERROR);
+    return info->currentCpuAffinityMask;
 }
 
 EXPORT(int, _sceKernelGetThreadEventInfo) {
@@ -774,18 +978,20 @@ EXPORT(int, _sceKernelGetThreadExitStatus, SceUID thid, SceInt32 *pExitStatus) {
     TRACY_FUNC(_sceKernelGetThreadExitStatus, thid, pExitStatus);
     if (thid == 0 || thid == thread_id)
         return SCE_KERNEL_ERROR_ILLEGAL_THREAD_ID;
-    const ThreadStateRef thread = emuenv.kernel.get_thread(thid);
+    const ThreadStatePtr thread = emuenv.kernel.get_thread(thid);
     if (!thread)
         return SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID;
     if (!pExitStatus)
         return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
-    const SceKernelThreadInfo info = thread->info();
-    if (info.status != SCE_KERNEL_THREAD_STATUS_DORMANT)
+    const auto info = thread->info();
+    if (!info)
+        return RET_ERROR(SCE_KERNEL_ERROR_ERROR);
+    if (info->status != SCE_KERNEL_THREAD_STATUS_DORMANT)
         return SCE_KERNEL_ERROR_NOT_DORMANT;
     // A thread that never started has no exit status yet
-    if (info.exitStatus == static_cast<SceInt32>(SCE_KERNEL_ERROR_DORMANT))
+    if (info->exitStatus == static_cast<SceInt32>(SCE_KERNEL_ERROR_DORMANT))
         return SCE_KERNEL_ERROR_DORMANT;
-    *pExitStatus = info.exitStatus;
+    *pExitStatus = info->exitStatus;
     return 0;
 }
 
@@ -793,11 +999,14 @@ EXPORT(SceInt32, _sceKernelGetThreadInfo, SceUID threadId, Ptr<SceKernelThreadIn
     TRACY_FUNC(_sceKernelGetThreadInfo, threadId, pInfo);
     STUBBED("STUB");
 
-    const ThreadStateRef thread = emuenv.kernel.get_thread(threadId ? threadId : thread_id);
-    if (!thread)
+    const ThreadStatePtr caller = emuenv.kernel.get_thread(thread_id);
+    if (!caller)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
+    const ThreadStatePtr thread = emuenv.kernel.get_thread(threadId ? threadId : thread_id);
+    if (!thread || &caller->cpu->mem != &thread->cpu->mem)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
 
-    SceKernelThreadInfo *info = pInfo.get(emuenv.mem);
+    SceKernelThreadInfo *info = pInfo.get(caller->cpu->mem);
     if (!info)
         return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_ADDR);
 
@@ -806,7 +1015,10 @@ EXPORT(SceInt32, _sceKernelGetThreadInfo, SceUID threadId, Ptr<SceKernelThreadIn
 
     // TODO: SCE_KERNEL_ERROR_ILLEGAL_CONTEXT check
 
-    write_info(info, thread->info());
+    const auto full = thread->info();
+    if (!full)
+        return RET_ERROR(SCE_KERNEL_ERROR_ERROR);
+    write_info(info, *full);
     return SCE_KERNEL_OK;
 }
 
@@ -817,11 +1029,16 @@ EXPORT(SceInt32, _sceKernelGetThreadRunStatus, SceKernelThreadRunStatus *status,
         return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_ADDR);
     if (*size > sizeof(*status))
         return RET_ERROR(SCE_KERNEL_ERROR_NO_MEMORY);
-    const SceKernelThreadInfo info = emuenv.kernel.get_thread(thread_id)->info();
+    const ThreadStatePtr thread = emuenv.kernel.get_thread(thread_id);
+    if (!thread)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
+    const auto info = thread->info();
+    if (!info)
+        return RET_ERROR(SCE_KERNEL_ERROR_ERROR);
     SceKernelThreadRunStatus record{};
     memcpy(&record, status, *size);
     record.size = sizeof(record);
-    record.cpuInfo[info.lastExecutedCpuId] = { info.processId, thread_id, info.currentPriority };
+    record.cpuInfo[info->lastExecutedCpuId] = { info->processId, thread_id, info->currentPriority };
     memcpy(status, &record, *size);
     return SCE_KERNEL_OK;
 }
@@ -833,13 +1050,17 @@ EXPORT(int, _sceKernelGetTimerBase) {
 
 EXPORT(SceInt32, _sceKernelGetTimerEventRemainingTime, SceUID timer_handle, SceKernelSysClock *time) {
     TRACY_FUNC(_sceKernelGetTimerEventRemainingTime, timer_handle, time);
-    if (!time)
+    const ThreadStatePtr caller = emuenv.kernel.get_thread(thread_id);
+    if (!caller)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
+    SceKernelSysClock *time_value = Ptr<SceKernelSysClock>(time, caller->cpu->mem).get(caller->cpu->mem);
+    if (!time || !time_value)
         return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_ADDR);
     // The time reads 0 when the call fails
     uint64_t left = 0;
-    const TimerRef timer = emuenv.kernel.objects.find<Timer>(timer_handle);
+    const TimerRef timer = find_process_timer(emuenv, thread_id, timer_handle);
     const SceInt32 result = timer ? timer->remaining_time(left) : SCE_KERNEL_ERROR_UNKNOWN_TIMER_ID;
-    *time = left;
+    *time_value = left;
     if (result < 0)
         return RET_ERROR(result);
     return SCE_KERNEL_OK;
@@ -847,12 +1068,15 @@ EXPORT(SceInt32, _sceKernelGetTimerEventRemainingTime, SceUID timer_handle, SceK
 
 EXPORT(SceInt32, _sceKernelGetTimerInfo, SceUID timer_handle, Ptr<SceKernelTimerInfo> pInfo) {
     TRACY_FUNC(_sceKernelGetTimerInfo, timer_handle, pInfo);
+    const ThreadStatePtr caller = emuenv.kernel.get_thread(thread_id);
+    if (!caller)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
     SceKernelTimerInfo full;
-    const TimerRef timer = emuenv.kernel.objects.find<Timer>(timer_handle);
+    const TimerRef timer = find_process_timer(emuenv, thread_id, timer_handle);
     if (!timer || timer->timer_info(full) != SCE_KERNEL_OK)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_TIMER_ID);
 
-    SceKernelTimerInfo *info = pInfo.get(emuenv.mem);
+    SceKernelTimerInfo *info = pInfo.get(caller->cpu->mem);
     if (!info)
         return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_ADDR);
 
@@ -874,40 +1098,57 @@ EXPORT(int, _sceKernelGetTimerTime) {
 
 EXPORT(int, _sceKernelLockLwMutex, Ptr<SceKernelLwMutexWork> workarea, int lock_count, Ptr<SceUInt32> ptimeout, SceInt32 callbacks) {
     TRACY_FUNC(_sceKernelLockLwMutex, workarea, lock_count, ptimeout, callbacks);
-    // The lock works on a copy of the timeout, which is written back after it
-    if (ptimeout && !is_valid_addr_len(emuenv.mem, ptimeout.address(), sizeof(SceUInt32)))
+    const ThreadStatePtr thread = emuenv.kernel.get_thread(thread_id);
+    if (!thread)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
+    MemState &mem = thread->cpu->mem;
+    SceUInt32 timeout = 0;
+    if (ptimeout && (!read_guest_memory(mem, ptimeout.address(), &timeout, sizeof(timeout)) || !prepare_guest_memory_write(mem, ptimeout.address(), sizeof(timeout))))
         return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
-    SceUInt32 timeout = ptimeout ? *ptimeout.get(emuenv.mem) : 0;
     Ref<LwMutex> mutex;
-    SceInt32 result = find_lw_mutex(emuenv, workarea, mutex);
+    SceInt32 result = find_lw_mutex(emuenv, mem, workarea, mutex);
     if (result)
         result = RET_ERROR(result);
     else
-        result = mutex->lock(emuenv.mem, *emuenv.kernel.get_thread(thread_id), lock_count, ptimeout ? &timeout : nullptr, callbacks != 0);
-    if (ptimeout && !copy_out(emuenv.mem, ptimeout, timeout))
+        result = mutex->lock(mem, *thread, lock_count, ptimeout ? &timeout : nullptr, callbacks != 0);
+    if (ptimeout && !write_guest_memory(mem, ptimeout.address(), &timeout, sizeof(timeout)))
         return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
     return result;
 }
 
-EXPORT(int, _sceKernelLockMutex, SceUID mutexid, int lock_count, unsigned int *timeout) {
+EXPORT(int, _sceKernelLockMutex, SceUID mutexid, int lock_count, Ptr<SceUInt32> timeout) {
     TRACY_FUNC(_sceKernelLockMutex, mutexid, lock_count, timeout);
-    const MutexRef mutex = emuenv.kernel.objects.find<HeavyMutex>(mutexid);
-    if (!mutex)
+    const ThreadStatePtr thread = emuenv.kernel.get_thread(thread_id);
+    if (!thread)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
+    const MutexRef mutex = threadmgr::find_heavy_mutex(emuenv.kernel, *thread, mutexid);
+    if (!mutex) {
+        LOG_ERROR_ONCE("Thread {} could not find accessible mutex {}", thread_id, log_hex(mutexid));
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_MUTEX_ID);
-    SceUInt32 time_left = timeout ? *timeout : 0;
-    const SceInt32 result = mutex->acquire(*emuenv.kernel.get_thread(thread_id), lock_count, timeout ? &time_left : nullptr, false);
-    if (timeout)
-        *timeout = time_left;
+    }
+    SceUInt32 time_left = 0;
+    if (timeout) {
+        MemState &mem = thread->cpu->mem;
+        if (!read_guest_memory(mem, timeout.address(), &time_left, sizeof(time_left))
+            || !prepare_guest_memory_write(mem, timeout.address(), sizeof(time_left)))
+            return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
+    }
+    const SceInt32 result = mutex->acquire(*thread, lock_count, timeout ? &time_left : nullptr, false);
+    if (timeout && !write_guest_memory(thread->cpu->mem, timeout.address(), &time_left, sizeof(time_left)))
+        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
     return result;
 }
 
 EXPORT(SceInt32, _sceKernelLockMutexCB, SceUID mutexId, SceInt32 lockCount, SceUInt32 *pTimeout) {
     TRACY_FUNC(_sceKernelLockMutexCB, mutexId, lockCount, pTimeout);
-    const MutexRef mutex = emuenv.kernel.objects.find<HeavyMutex>(mutexId);
+    const ThreadStatePtr thread = emuenv.kernel.get_thread(thread_id);
+    if (!thread)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
+    const MutexRef mutex = threadmgr::find_heavy_mutex(emuenv.kernel, *thread, mutexId);
     if (!mutex)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_MUTEX_ID);
     SceUInt32 time_left = pTimeout ? *pTimeout : 0;
-    const SceInt32 result = mutex->acquire(*emuenv.kernel.get_thread(thread_id), lockCount, pTimeout ? &time_left : nullptr, true);
+    const SceInt32 result = mutex->acquire(*thread, lockCount, pTimeout ? &time_left : nullptr, true);
     if (pTimeout)
         *pTimeout = time_left;
     return result;
@@ -973,7 +1214,7 @@ EXPORT(int, _sceKernelPollEvent, SceUID event_id, SceUInt32 bit_pattern, SceUInt
         *result_pattern = 0;
     if (user_data)
         *user_data = 0;
-    if (const EventRef event = emuenv.kernel.objects.find<Event>(event_id))
+    if (const EventRef event = find_event(emuenv, thread_id, event_id))
         return event->poll(bit_pattern, result_pattern, user_data);
     return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_EVENT_ID);
 }
@@ -993,7 +1234,7 @@ EXPORT(SceInt32, _sceKernelPulseEventWithNotifyCallback, SceUID event_id, SceUIn
     TRACY_FUNC(_sceKernelPulseEventWithNotifyCallback, event_id, set_pattern, opt);
     if (!opt)
         return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_ADDR);
-    const EventRef event = emuenv.kernel.objects.find<Event>(event_id);
+    const EventRef event = ref_cast<Event>(emuenv.kernel.objects.find(event_id));
     if (!event)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_EVENT_ID);
     return event->set_or_pulse_and_notify(set_pattern, opt->user_data, false, opt->notify_arg);
@@ -1009,27 +1250,15 @@ EXPORT(int, _sceKernelReceiveMsgPipeVectorCB) {
     return UNIMPLEMENTED();
 }
 
-EXPORT(SceUID, _sceKernelRegisterThreadEventHandler, Ptr<const char> name, SceUID thread_mask, SceUInt32 mask, sceKernelRegisterThreadEventHandlerOpt *opt) {
+EXPORT(SceUID, _sceKernelRegisterThreadEventHandler, Ptr<const char> name, SceUID thread_mask, SceUInt32 mask, Ptr<sceKernelRegisterThreadEventHandlerOpt> opt) {
     TRACY_FUNC(_sceKernelRegisterThreadEventHandler, name, thread_mask, mask, opt);
-    if (!opt)
-        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_ARGUMENT);
-    if (!name)
-        return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_ADDR);
-    char name_copy[SCE_UID_NAMELEN + 1];
-    if (copy_guest_string(emuenv.mem, name, name_copy) < 0)
-        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
-    const SceUID target = thread_mask ? thread_mask : thread_id;
-    if (target != SCE_KERNEL_THREAD_ID_PROCESS_ALL_ID && !emuenv.kernel.get_thread(target))
+    const ThreadStatePtr caller = emuenv.kernel.get_thread(thread_id);
+    if (!caller)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
-    if (emuenv.kernel.get_thread(thread_id)->in_event_handler())
-        return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_CONTEXT);
-    // A thread that registers for itself has started already, so it can only ask for its end
-    const bool bad_mask = target == thread_id ? mask != SCE_KERNEL_THREAD_EVENT_TYPE_END : (mask & ~(SCE_KERNEL_THREAD_EVENT_TYPE_START | SCE_KERNEL_THREAD_EVENT_TYPE_END)) != 0;
-    if (bad_mask)
-        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_ARGUMENT);
-    if (!is_valid_addr(emuenv.mem, opt->handler.address() & ~arm::THUMB_BIT))
+    const sceKernelRegisterThreadEventHandlerOpt *opt_info = opt.get(caller->cpu->mem);
+    if (!opt_info)
         return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_ADDR);
-    return emuenv.kernel.register_thread_event_handler(Ref<ThreadEventHandler>::make(name_copy, target, mask, opt->handler.address(), opt->common));
+    return threadmgr::register_thread_event_handler(emuenv, thread_id, thread_mask, mask, opt_info->handler, opt_info->common);
 }
 
 EXPORT(int, _sceKernelSendMsgPipeVector) {
@@ -1046,7 +1275,7 @@ EXPORT(SceInt32, _sceKernelSetEventWithNotifyCallback, SceUID event_id, SceUInt3
     TRACY_FUNC(_sceKernelSetEventWithNotifyCallback, event_id, set_pattern, opt);
     if (!opt)
         return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_ADDR);
-    const EventRef event = emuenv.kernel.objects.find<Event>(event_id);
+    const EventRef event = ref_cast<Event>(emuenv.kernel.objects.find(event_id));
     if (!event)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_EVENT_ID);
     return event->set_or_pulse_and_notify(set_pattern, opt->user_data, true, opt->notify_arg);
@@ -1066,7 +1295,7 @@ EXPORT(int, _sceKernelSetThreadContextForVM, SceUID threadId, Ptr<SceKernelThrea
         return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_ADDR);
     if (const int error = vm_block_words_error(infoCpu, infoVfp))
         return RET_ERROR(error);
-    ThreadStateRef thread;
+    ThreadStatePtr thread;
     if (const int error = vm_thread(emuenv, threadId, thread))
         return RET_ERROR(error);
     if (const SceInt32 error = thread->set_vm_context(infoCpu, infoVfp))
@@ -1074,30 +1303,49 @@ EXPORT(int, _sceKernelSetThreadContextForVM, SceUID threadId, Ptr<SceKernelThrea
     return SCE_KERNEL_OK;
 }
 
-EXPORT(int, _sceKernelSetTimerEvent) {
-    TRACY_FUNC(_sceKernelSetTimerEvent);
-    return UNIMPLEMENTED();
+EXPORT(SceInt32, _sceKernelSetTimerEvent, SceUID timer_handle, SceInt32 type, Ptr<SceKernelSysClock> interval, SceInt32 repeats) {
+    TRACY_FUNC(_sceKernelSetTimerEvent, timer_handle, type, interval, repeats);
+    const ThreadStatePtr caller = emuenv.kernel.get_thread(thread_id);
+    if (!caller)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
+    const TimerRef timer = find_process_timer(emuenv, thread_id, timer_handle);
+    if (!timer)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_TIMER_ID);
+    if (!interval)
+        return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_ADDR);
+
+    SceKernelSysClock interval_value;
+    if (!read_guest_memory(caller->cpu->mem, interval.address(), &interval_value, sizeof(interval_value)))
+        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
+    return timer->set_event(type, interval_value, repeats);
 }
 
 EXPORT(SceInt32, _sceKernelSetTimerTime, SceUID timer_handle, SceKernelSysClock *time) {
     TRACY_FUNC(_sceKernelSetTimerTime, timer_handle, time);
     // The new time is read before the timer is looked up, and the old one goes back in its place
-    if (!time)
+    const ThreadStatePtr caller = emuenv.kernel.get_thread(thread_id);
+    if (!caller)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
+    SceKernelSysClock time_value{};
+    if (!time || !read_guest_memory(caller->cpu->mem, Ptr<SceKernelSysClock>(time, caller->cpu->mem).address(), &time_value, sizeof(time_value)))
         return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
-    const TimerRef timer = emuenv.kernel.objects.find<Timer>(timer_handle);
+    const TimerRef timer = find_process_timer(emuenv, thread_id, timer_handle);
     if (!timer)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_TIMER_ID);
-    const auto old_time = timer->set_time(*time);
+    const auto old_time = timer->set_time(time_value);
     if (!old_time)
         return RET_ERROR(old_time.error());
-    *time = *old_time;
+    if (!write_guest_memory(caller->cpu->mem, Ptr<SceKernelSysClock>(time, caller->cpu->mem).address(), &*old_time, sizeof(*old_time)))
+        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
     return SCE_KERNEL_OK;
 }
 
 EXPORT(int, _sceKernelSignalLwCond, Ptr<SceKernelLwCondWork> workarea) {
     TRACY_FUNC(_sceKernelSignalLwCond, workarea);
-    SceUID condid = workarea.get(emuenv.mem)->uid;
-    const CondvarRef condvar = emuenv.kernel.objects.find<LwCond>(condid);
+    const ThreadStatePtr thread = emuenv.kernel.get_thread(thread_id);
+    if (!thread)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
+    const CondvarRef condvar = threadmgr::find_lw_cond(emuenv.kernel, *thread, workarea);
     if (!condvar)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_LW_COND_ID);
     return condvar->signal(Condvar::SignalTarget(Condvar::SignalTarget::Type::Any));
@@ -1105,8 +1353,10 @@ EXPORT(int, _sceKernelSignalLwCond, Ptr<SceKernelLwCondWork> workarea) {
 
 EXPORT(int, _sceKernelSignalLwCondAll, Ptr<SceKernelLwCondWork> workarea) {
     TRACY_FUNC(_sceKernelSignalLwCondAll, workarea);
-    SceUID condid = workarea.get(emuenv.mem)->uid;
-    const CondvarRef condvar = emuenv.kernel.objects.find<LwCond>(condid);
+    const ThreadStatePtr thread = emuenv.kernel.get_thread(thread_id);
+    if (!thread)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
+    const CondvarRef condvar = threadmgr::find_lw_cond(emuenv.kernel, *thread, workarea);
     if (!condvar)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_LW_COND_ID);
     return condvar->signal(Condvar::SignalTarget(Condvar::SignalTarget::Type::All));
@@ -1119,13 +1369,20 @@ EXPORT(int, _sceKernelSignalLwCondTo) {
 
 EXPORT(int, _sceKernelStartThread, SceUID thid, SceSize arglen, Ptr<void> argp) {
     TRACY_FUNC(_sceKernelStartThread, thid, arglen, argp);
-    if (thid == 0 || thid == thread_id)
-        return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_THREAD_ID);
+    const ThreadStatePtr caller = emuenv.kernel.get_thread(thread_id);
+    if (!caller)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
     auto thread = emuenv.kernel.get_thread(thid);
     if (!thread)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
-    if (emuenv.kernel.get_thread(thread_id)->in_event_handler())
-        return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_CONTEXT);
+
+    if (&caller->cpu->mem != &thread->cpu->mem) {
+        LOG_WARN("Thread {} cannot start thread {} from a different address space", thread_id, thid);
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
+    }
+    if (arglen > 0 && (!argp || !is_valid_addr_len(caller->cpu->mem, argp.address(), arglen)))
+        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
+
     const int res = thread->start(arglen, argp);
     if (res < 0)
         return RET_ERROR(res);
@@ -1144,19 +1401,25 @@ EXPORT(int, _sceKernelTrySendMsgPipeVector) {
 
 EXPORT(SceInt32, _sceKernelUnlockLwMutex, Ptr<SceKernelLwMutexWork> workarea, SceInt32 unlock_count) {
     TRACY_FUNC(_sceKernelUnlockLwMutex, workarea, unlock_count);
+    const ThreadStatePtr thread = emuenv.kernel.get_thread(thread_id);
+    if (!thread)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
     Ref<LwMutex> mutex;
-    if (const SceInt32 error = find_lw_mutex(emuenv, workarea, mutex))
+    if (const SceInt32 error = find_lw_mutex(emuenv, thread->cpu->mem, workarea, mutex))
         return RET_ERROR(error);
-    return mutex->unlock(emuenv.mem, *emuenv.kernel.get_thread(thread_id), unlock_count);
+    return mutex->unlock(thread->cpu->mem, *thread, unlock_count);
 }
 
 EXPORT(SceInt32, _sceKernelWaitCond, SceUID condId, SceUInt32 *pTimeout) {
     TRACY_FUNC(_sceKernelWaitCond, condId, pTimeout);
-    const CondvarRef condvar = emuenv.kernel.objects.find<HeavyCond>(condId);
+    const ThreadStatePtr caller = emuenv.kernel.get_thread(thread_id);
+    if (!caller)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
+    const auto condvar = threadmgr::find_process_sync_object<HeavyCond>(emuenv.kernel, *caller, condId);
     if (!condvar)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_COND_ID);
     SceUInt32 time_left = pTimeout ? *pTimeout : 0;
-    const SceInt32 result = condvar->wait(emuenv.mem, *emuenv.kernel.get_thread(thread_id), pTimeout ? &time_left : nullptr, false);
+    const SceInt32 result = condvar->wait(caller->cpu->mem, *caller, pTimeout ? &time_left : nullptr, false);
     if (pTimeout)
         *pTimeout = time_left;
     return result;
@@ -1164,11 +1427,14 @@ EXPORT(SceInt32, _sceKernelWaitCond, SceUID condId, SceUInt32 *pTimeout) {
 
 EXPORT(SceInt32, _sceKernelWaitCondCB, SceUID condId, SceUInt32 *pTimeout) {
     TRACY_FUNC(_sceKernelWaitCondCB, condId, pTimeout);
-    const CondvarRef condvar = emuenv.kernel.objects.find<HeavyCond>(condId);
+    const ThreadStatePtr caller = emuenv.kernel.get_thread(thread_id);
+    if (!caller)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
+    const auto condvar = threadmgr::find_process_sync_object<HeavyCond>(emuenv.kernel, *caller, condId);
     if (!condvar)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_COND_ID);
     SceUInt32 time_left = pTimeout ? *pTimeout : 0;
-    const SceInt32 result = condvar->wait(emuenv.mem, *emuenv.kernel.get_thread(thread_id), pTimeout ? &time_left : nullptr, true);
+    const SceInt32 result = condvar->wait(caller->cpu->mem, *caller, pTimeout ? &time_left : nullptr, true);
     if (pTimeout)
         *pTimeout = time_left;
     return result;
@@ -1245,12 +1511,15 @@ EXPORT(int, _sceKernelWaitExceptionCB) {
 
 EXPORT(int, _sceKernelWaitLwCond, Ptr<SceKernelLwCondWork> workarea, SceUInt32 *timeout) {
     TRACY_FUNC(_sceKernelWaitLwCond, workarea, timeout);
-    const auto cond_id = workarea.get(emuenv.mem)->uid;
-    const CondvarRef condvar = emuenv.kernel.objects.find<LwCond>(cond_id);
+    const ThreadStatePtr thread = emuenv.kernel.get_thread(thread_id);
+    if (!thread)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
+    MemState &mem = thread->cpu->mem;
+    const CondvarRef condvar = threadmgr::find_lw_cond(emuenv.kernel, *thread, workarea);
     if (!condvar)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_LW_COND_ID);
     SceUInt32 time_left = timeout ? *timeout : 0;
-    const SceInt32 result = condvar->wait(emuenv.mem, *emuenv.kernel.get_thread(thread_id), timeout ? &time_left : nullptr, false);
+    const SceInt32 result = condvar->wait(mem, *thread, timeout ? &time_left : nullptr, false);
     if (timeout)
         *timeout = time_left;
     return result;
@@ -1258,12 +1527,15 @@ EXPORT(int, _sceKernelWaitLwCond, Ptr<SceKernelLwCondWork> workarea, SceUInt32 *
 
 EXPORT(SceInt32, _sceKernelWaitLwCondCB, Ptr<SceKernelLwCondWork> pWork, SceUInt32 *pTimeout) {
     TRACY_FUNC(_sceKernelWaitLwCondCB, pWork, pTimeout);
-    const auto cond_id = pWork.get(emuenv.mem)->uid;
-    const CondvarRef condvar = emuenv.kernel.objects.find<LwCond>(cond_id);
+    const ThreadStatePtr thread = emuenv.kernel.get_thread(thread_id);
+    if (!thread)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
+    MemState &mem = thread->cpu->mem;
+    const CondvarRef condvar = threadmgr::find_lw_cond(emuenv.kernel, *thread, pWork);
     if (!condvar)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_LW_COND_ID);
     SceUInt32 time_left = pTimeout ? *pTimeout : 0;
-    const SceInt32 result = condvar->wait(emuenv.mem, *emuenv.kernel.get_thread(thread_id), pTimeout ? &time_left : nullptr, true);
+    const SceInt32 result = condvar->wait(mem, *thread, pTimeout ? &time_left : nullptr, true);
     if (pTimeout)
         *pTimeout = time_left;
     return result;
@@ -1281,17 +1553,14 @@ EXPORT(SceInt32, _sceKernelWaitMultipleEventsCB, SceKernelWaitEvent *events, Sce
 
 EXPORT(SceInt32, _sceKernelWaitSema, SceUID semaId, SceInt32 needCount, SceUInt32 *pTimeout) {
     TRACY_FUNC(_sceKernelWaitSema, semaId, needCount, pTimeout);
-    // The count is checked once the UID names an object, before its class is
-    const Ref<KernelObject> object = emuenv.kernel.objects.find(semaId);
-    if (!object)
-        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_SEMA_ID);
-    if (needCount < 1)
-        return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_COUNT);
-    const SemaphoreRef semaphore = ref_cast<Semaphore>(object);
+    const ThreadStatePtr caller = emuenv.kernel.get_thread(thread_id);
+    if (!caller)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
+    const SemaphoreRef semaphore = threadmgr::find_semaphore(emuenv.kernel, *caller, semaId);
     if (!semaphore)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_SEMA_ID);
     SceUInt32 time_left = pTimeout ? *pTimeout : 0;
-    const SceInt32 result = semaphore->wait(*emuenv.kernel.get_thread(thread_id), needCount, pTimeout ? &time_left : nullptr, false);
+    const SceInt32 result = semaphore->wait(*caller, needCount, pTimeout ? &time_left : nullptr, false);
     if (pTimeout)
         *pTimeout = time_left;
     return result;
@@ -1299,17 +1568,14 @@ EXPORT(SceInt32, _sceKernelWaitSema, SceUID semaId, SceInt32 needCount, SceUInt3
 
 EXPORT(SceInt32, _sceKernelWaitSemaCB, SceUID semaId, SceInt32 needCount, SceUInt32 *pTimeout) {
     TRACY_FUNC(_sceKernelWaitSemaCB, semaId, needCount, pTimeout);
-    // The count is checked once the UID names an object, before its class is
-    const Ref<KernelObject> object = emuenv.kernel.objects.find(semaId);
-    if (!object)
-        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_SEMA_ID);
-    if (needCount < 1)
-        return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_COUNT);
-    const SemaphoreRef semaphore = ref_cast<Semaphore>(object);
+    const ThreadStatePtr caller = emuenv.kernel.get_thread(thread_id);
+    if (!caller)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
+    const SemaphoreRef semaphore = threadmgr::find_semaphore(emuenv.kernel, *caller, semaId);
     if (!semaphore)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_SEMA_ID);
     SceUInt32 time_left = pTimeout ? *pTimeout : 0;
-    const SceInt32 result = semaphore->wait(*emuenv.kernel.get_thread(thread_id), needCount, pTimeout ? &time_left : nullptr, true);
+    const SceInt32 result = semaphore->wait(*caller, needCount, pTimeout ? &time_left : nullptr, true);
     if (pTimeout)
         *pTimeout = time_left;
     return result;
@@ -1343,26 +1609,42 @@ static int wait_thread_end(ThreadState &waiter, ThreadState &target, int *stat, 
     return r;
 }
 
-EXPORT(int, _sceKernelWaitThreadEnd, SceUID thid, int *stat, SceUInt *timeout) {
+EXPORT(int, _sceKernelWaitThreadEnd, SceUID thid, Ptr<SceInt32> stat, Ptr<SceUInt32> timeout) {
     TRACY_FUNC(_sceKernelWaitThreadEnd, thid, stat, timeout);
+    const ThreadStatePtr waiter = emuenv.kernel.get_thread(thread_id);
+    if (!waiter)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
     if (thid == 0 || thid == thread_id)
         return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_THREAD_ID);
-    const ThreadStateRef waiter = emuenv.kernel.get_thread(thread_id);
-    const ThreadStateRef target = emuenv.kernel.get_thread(thid);
+    const ThreadStatePtr target = emuenv.kernel.get_thread(thid);
     if (!target)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
-    return wait_thread_end(*waiter, *target, stat, timeout, false);
+    if (&waiter->cpu->mem != &target->cpu->mem)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
+    SceInt32 *status = stat.get(waiter->cpu->mem);
+    SceUInt32 *timeout_value = timeout.get(waiter->cpu->mem);
+    if ((stat && !status) || (timeout && !timeout_value))
+        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
+    return wait_thread_end(*waiter, *target, status, timeout_value, false);
 }
 
-EXPORT(int, _sceKernelWaitThreadEndCB, SceUID thid, int *stat, SceUInt *timeout) {
+EXPORT(int, _sceKernelWaitThreadEndCB, SceUID thid, Ptr<SceInt32> stat, Ptr<SceUInt32> timeout) {
     TRACY_FUNC(_sceKernelWaitThreadEndCB, thid, stat, timeout);
+    const ThreadStatePtr waiter = emuenv.kernel.get_thread(thread_id);
+    if (!waiter)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
     if (thid == 0 || thid == thread_id)
         return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_THREAD_ID);
-    const ThreadStateRef waiter = emuenv.kernel.get_thread(thread_id);
-    const ThreadStateRef target = emuenv.kernel.get_thread(thid);
+    const ThreadStatePtr target = emuenv.kernel.get_thread(thid);
     if (!target)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
-    return wait_thread_end(*waiter, *target, stat, timeout, true);
+    if (&waiter->cpu->mem != &target->cpu->mem)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
+    SceInt32 *status = stat.get(waiter->cpu->mem);
+    SceUInt32 *timeout_value = timeout.get(waiter->cpu->mem);
+    if ((stat && !status) || (timeout && !timeout_value))
+        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
+    return wait_thread_end(*waiter, *target, status, timeout_value, true);
 }
 
 EXPORT(SceInt32, sceKernelCancelCallback, SceUID callbackId) {
@@ -1370,7 +1652,7 @@ EXPORT(SceInt32, sceKernelCancelCallback, SceUID callbackId) {
     const CallbackRef cb = emuenv.kernel.objects.find<Callback>(callbackId);
     if (!cb)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_CALLBACK_ID);
-    const ThreadStateRef owner = emuenv.kernel.get_thread(cb->thread_id);
+    const ThreadStatePtr owner = emuenv.kernel.get_thread(cb->thread_id);
     if (!owner)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
     owner->cancel_callback(*cb);
@@ -1386,12 +1668,13 @@ EXPORT(int, sceKernelChangeActiveCpuMask, SceUInt32 mask) {
 
 EXPORT(SceInt32, sceKernelChangeThreadCpuAffinityMask, SceUID thid, SceInt32 affinity_mask) {
     TRACY_FUNC(sceKernelChangeThreadCpuAffinityMask, thid, affinity_mask);
-    const ThreadStateRef thread = emuenv.kernel.get_thread(thid ? thid : thread_id);
+    const ThreadStatePtr thread = emuenv.kernel.get_thread(thid ? thid : thread_id);
 
     if (!thread)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
 
-    if (affinity_mask & ~SCE_KERNEL_CPU_MASK_USER_ALL)
+    constexpr SceInt32 allowed_cpu_mask = SCE_KERNEL_CPU_MASK_USER_ALL | SCE_KERNEL_CPU_MASK_SYSTEM;
+    if (affinity_mask & ~allowed_cpu_mask)
         return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_CPU_AFFINITY_MASK);
 
     return thread->change_affinity_mask(affinity_mask);
@@ -1399,7 +1682,7 @@ EXPORT(SceInt32, sceKernelChangeThreadCpuAffinityMask, SceUID thid, SceInt32 aff
 
 EXPORT(SceInt32, sceKernelChangeThreadPriority2, SceUID thid, SceInt32 priority) {
     TRACY_FUNC(sceKernelChangeThreadPriority2, thid, priority);
-    const ThreadStateRef thread = emuenv.kernel.get_thread(thid ? thid : thread_id);
+    const ThreadStatePtr thread = emuenv.kernel.get_thread(thid ? thid : thread_id);
     if (!thread)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
     const int resolved = resolve_priority(priority, *emuenv.kernel.get_thread(thread_id));
@@ -1422,7 +1705,7 @@ EXPORT(int, sceKernelChangeThreadVfpException, SceInt32 clearMask, SceInt32 setM
     if (((clearMask | setMask) & 0xf7ffff60) != 0 || (clearMask & setMask) != 0) {
         return RET_ERROR(SCE_KERNEL_ERROR_INVALID_ARGUMENT);
     }
-    const ThreadStateRef thread = emuenv.kernel.get_thread(thread_id);
+    const ThreadStatePtr thread = emuenv.kernel.get_thread(thread_id);
     if (!thread)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
     int &vfp_exception = thread->tls_slot(TLS_VFP_EXCEPTION);
@@ -1434,7 +1717,10 @@ EXPORT(int, sceKernelChangeThreadVfpException, SceInt32 clearMask, SceInt32 setM
 
 EXPORT(SceInt32, sceKernelCheckCallback) {
     TRACY_FUNC(sceKernelCheckCallback);
-    return emuenv.kernel.get_thread(thread_id)->process_callbacks();
+    const ThreadStatePtr caller = emuenv.kernel.get_thread(thread_id);
+    if (!caller)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
+    return caller->process_callbacks();
 }
 
 EXPORT(int, sceKernelCheckWaitableStatus) {
@@ -1444,7 +1730,7 @@ EXPORT(int, sceKernelCheckWaitableStatus) {
 
 EXPORT(SceInt32, sceKernelClearEvent, SceUID event_id, SceUInt32 clear_pattern) {
     TRACY_FUNC(sceKernelClearEvent, event_id, clear_pattern);
-    if (const EventRef event = emuenv.kernel.objects.find<Event>(event_id))
+    if (const EventRef event = find_event(emuenv, thread_id, event_id))
         return event->clear(clear_pattern);
     return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_EVENT_ID);
 }
@@ -1460,6 +1746,11 @@ EXPORT(SceInt32, sceKernelClearEventFlag, SceUID evfId, SceUInt32 bitPattern) {
 EXPORT(int, sceKernelCloseCond, SceUID condition_variable_id) {
     TRACY_FUNC(sceKernelCloseCond, condition_variable_id);
     // A close of a condition variable is its delete
+    const ThreadStatePtr caller = emuenv.kernel.get_thread(thread_id);
+    if (!caller)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
+    if (!threadmgr::find_process_sync_object<HeavyCond>(emuenv.kernel, *caller, condition_variable_id))
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_COND_ID);
     if (!emuenv.kernel.objects.remove<HeavyCond>(condition_variable_id, thread_id))
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_COND_ID);
     return SCE_KERNEL_OK;
@@ -1467,28 +1758,37 @@ EXPORT(int, sceKernelCloseCond, SceUID condition_variable_id) {
 
 EXPORT(int, sceKernelCloseEventFlag, SceUID evfId) {
     TRACY_FUNC(sceKernelCloseEventFlag, evfId);
-    // Opens return the creating UID, so a close of a known object does nothing
-    if (!emuenv.kernel.objects.find<EventFlag>(evfId))
+    const ThreadStatePtr caller = emuenv.kernel.get_thread(thread_id);
+    if (!caller)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
+    if (!emuenv.kernel.objects.remove_event_flag_reference(evfId, thread_id, true, uses_legacy_event_flag_uid_rules(emuenv, caller->cpu->mem)))
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_EVF_ID);
     return SCE_KERNEL_OK;
 }
 
 EXPORT(SceInt32, sceKernelCloseMsgPipe, SceUID msgPipeId) {
     TRACY_FUNC(sceKernelCloseMsgPipe, msgPipeId);
-    const MsgPipeRef msgpipe = emuenv.kernel.objects.find<MsgPipe>(msgPipeId);
-    if (!msgpipe)
+    const MsgPipeRef msgpipe = emuenv.kernel.objects.close_msg_pipe_reference<MsgPipe>(msgPipeId);
+    if (!msgpipe) {
+        LOG_WARN("{}: cannot close message-pipe UID {} because it is not an open reference", export_name, msgPipeId);
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_MSG_PIPE_ID);
-    // The pipe stays, only the close event tells its waiters. A delete that came first wins.
-    if (msgpipe->set_system_event(SCE_KERNEL_EVENT_CLOSE, system_event_user_data(thread_id)) != SCE_KERNEL_OK)
-        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_MSG_PIPE_ID);
+    }
+
+    LOG_INFO("{}: closed message-pipe handle UID {} for '{}' (server UID {}, creator process {})", export_name, msgPipeId, msgpipe->name, msgpipe->uid, msgpipe->get_creator_process_id());
     return SCE_KERNEL_OK;
 }
 
-EXPORT(int, sceKernelCloseMutex, SceUID mutexId) {
-    TRACY_FUNC(sceKernelCloseMutex, mutexId);
-    // Opens return the creating UID, so a close of a known object does nothing
-    if (!emuenv.kernel.objects.find<HeavyMutex>(mutexId))
+EXPORT(int, sceKernelCloseMutex, SceUID mutex_id) {
+    TRACY_FUNC(sceKernelCloseMutex, mutex_id);
+    const ThreadStatePtr caller = emuenv.kernel.get_thread(thread_id);
+    if (!caller)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
+    if (!threadmgr::find_heavy_mutex(emuenv.kernel, *caller, mutex_id)) {
+        LOG_ERROR("sceKernelCloseMutex: thread {} cannot find mutex {}", thread_id, log_hex(mutex_id));
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_MUTEX_ID);
+    }
+
+    // Open mutexes currently use the owner UID, so closing validates without deleting the object.
     return SCE_KERNEL_OK;
 }
 
@@ -1505,11 +1805,22 @@ EXPORT(int, sceKernelCloseRWLock, SceUID rwLockId) {
     return SCE_KERNEL_OK;
 }
 
-EXPORT(int, sceKernelCloseSema, SceUID semaId) {
-    TRACY_FUNC(sceKernelCloseSema, semaId);
-    // Opens return the creating UID, so a close of a known object does nothing
-    if (!emuenv.kernel.objects.find<Semaphore>(semaId))
+EXPORT(SceInt32, sceKernelCloseSema, SceUID sema_id) {
+    TRACY_FUNC(sceKernelCloseSema, sema_id);
+    const ThreadStatePtr caller = emuenv.kernel.get_thread(thread_id);
+    if (!caller)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
+    const SemaphoreRef semaphore = threadmgr::find_semaphore(emuenv.kernel, *caller, sema_id);
+    if (!semaphore) {
+        LOG_ERROR("sceKernelCloseSema: thread {} cannot find semaphore {}", thread_id, log_hex(sema_id));
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_SEMA_ID);
+    }
+
+    if (const auto identity = emuenv.kernel.get_process_identity(caller->cpu->mem)) {
+        emuenv.kernel.objects.close_semaphore_reference(sema_id, identity->pid, thread_id);
+    }
+
+    // Open semaphores share the server UID, closing validates the object and releases its tracked reference.
     return SCE_KERNEL_OK;
 }
 
@@ -1518,8 +1829,11 @@ EXPORT(SceInt32, sceKernelCloseSimpleEvent, SceUID event_id) {
     const SimpleEventRef event = emuenv.kernel.objects.find<SimpleEvent>(event_id);
     if (!event)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_SIMPLE_EVENT_ID);
+    const auto pid = emuenv.kernel.get_thread_process_id(thread_id);
+    if (!pid)
+        return RET_ERROR(SCE_KERNEL_ERROR_ERROR);
     // The event stays, only the close event tells its waiters. A delete that came first wins.
-    if (event->set_system_event(SCE_KERNEL_EVENT_CLOSE, system_event_user_data(thread_id)) != SCE_KERNEL_OK)
+    if (event->set_system_event(SCE_KERNEL_EVENT_CLOSE, system_event_user_data(thread_id, *pid)) != SCE_KERNEL_OK)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_SIMPLE_EVENT_ID);
     return SCE_KERNEL_OK;
 }
@@ -1534,11 +1848,15 @@ EXPORT(int, sceKernelCloseTimer, SceUID timerId) {
 
 EXPORT(SceUID, sceKernelCreateCallback, Ptr<const char> name, SceUInt32 attr, Ptr<SceKernelCallbackFunction> callbackFunc, Ptr<void> pCommon) {
     TRACY_FUNC(sceKernelCreateCallback, name, attr, callbackFunc, pCommon);
+    const ThreadStatePtr caller = emuenv.kernel.get_thread(thread_id);
+    if (!caller)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
+    MemState &mem = caller->cpu->mem;
     if (!name)
         return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_ADDR);
     // The name is read up to one byte past the kept length
     char name_copy[SCE_UID_NAMELEN + 1];
-    const int name_length = copy_guest_string(emuenv.mem, name, name_copy);
+    const int name_length = copy_guest_string(mem, name, name_copy);
     if (name_length < 0)
         return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
     // With the openable attribute, a name past the kept length is refused before the attribute
@@ -1546,7 +1864,7 @@ EXPORT(SceUID, sceKernelCreateCallback, Ptr<const char> name, SceUInt32 attr, Pt
         return RET_ERROR(SCE_KERNEL_ERROR_UID_NAME_TOO_LONG);
     if (attr)
         return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_ATTR);
-    if (!is_valid_addr(emuenv.mem, callbackFunc.address() & ~arm::THUMB_BIT))
+    if (!is_valid_addr(mem, callbackFunc.address() & ~arm::THUMB_BIT))
         return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_ADDR);
 
     return emuenv.kernel.get_thread(thread_id)->add_callback(Ref<Callback>::make(thread_id, name_copy, callbackFunc, pCommon));
@@ -1557,15 +1875,19 @@ constexpr SceUInt32 THREAD_OPT_FIELDS = SCE_KERNEL_THREAD_OPT_KSTACK_MEMTYPE | S
 
 // Returns the error a game's thread option struct gets, or SCE_KERNEL_OK
 static SceInt32 check_thread_options(const SceKernelThreadOptParam &opt) {
+    // Common Dialog's worker uses its dedicated writable user partition.
+    const auto is_valid_user_mem_type = [](SceUInt32 type) {
+        return type == SCE_KERNEL_MEMBLOCK_TYPE_USER_RW || type == SCE_KERNEL_MEMBLOCK_TYPE_USER_CDIALOG_RW;
+    };
     // Any other attribute makes the create ignore the struct
     if (opt.attr & ~THREAD_OPT_FIELDS)
         return SCE_KERNEL_OK;
     // A game can't choose its kernel stack, nor a block of its own for its stack
     if (opt.attr & SCE_KERNEL_THREAD_OPT_KSTACK_MEMTYPE)
         return SCE_KERNEL_ERROR_ILLEGAL_ATTR;
-    if ((opt.attr & SCE_KERNEL_THREAD_OPT_USTACK_MEMTYPE) && opt.uStackMemType != SCE_KERNEL_MEMBLOCK_TYPE_USER_RW)
+    if ((opt.attr & SCE_KERNEL_THREAD_OPT_USTACK_MEMTYPE) && !is_valid_user_mem_type(opt.uStackMemType))
         return SCE_KERNEL_ERROR_ILLEGAL_TYPE;
-    if ((opt.attr & SCE_KERNEL_THREAD_OPT_UTLS_MEMTYPE) && opt.uTLSMemType != SCE_KERNEL_MEMBLOCK_TYPE_USER_RW)
+    if ((opt.attr & SCE_KERNEL_THREAD_OPT_UTLS_MEMTYPE) && !is_valid_user_mem_type(opt.uTLSMemType))
         return SCE_KERNEL_ERROR_ILLEGAL_TYPE;
     if (opt.attr & SCE_KERNEL_THREAD_OPT_USTACK_MEMID)
         return SCE_KERNEL_ERROR_ILLEGAL_ATTR;
@@ -1576,45 +1898,73 @@ static SceInt32 check_thread_options(const SceKernelThreadOptParam &opt) {
 
 // The attributes sceKernelCreateThread takes
 constexpr SceUInt32 THREAD_CREATE_ATTRS = SCE_KERNEL_ATTR_TH_PRIO | SCE_KERNEL_THREAD_ATTR_NOUSE_VFP | SCE_KERNEL_THREAD_ATTR_VM | SCE_KERNEL_THREAD_ATTR_USER;
+constexpr SceUInt32 THREAD_ATTR_UNKNOWN_02000000 = 0x02000000U;
 
 EXPORT(int, sceKernelCreateThreadForUser, const char *name, SceKernelThreadEntry entry, int init_priority, SceKernelCreateThread_opt *options) {
     TRACY_FUNC(sceKernelCreateThreadForUser, name, entry, init_priority, options);
-    // The option's size word is copied in, then that many bytes, and fields past its size read as 0
-    SceKernelThreadOptParam opt{};
-    if (const Address option = options->option.address()) {
-        if (!is_valid_addr_len(emuenv.mem, option, sizeof(opt.size)))
-            return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
-        const SceSize size = options->option.get(emuenv.mem)->size;
-        if (size > sizeof(opt))
-            return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_SIZE);
-        if (!is_valid_addr_len(emuenv.mem, option, size))
-            return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
-        memcpy(&opt, options->option.get(emuenv.mem), size);
+    const ThreadStatePtr caller = emuenv.kernel.get_thread(thread_id);
+    if (!caller)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
+    const auto identity = emuenv.kernel.get_process_identity(caller->cpu->mem);
+    if (!identity) {
+        LOG_ERROR("Cannot create thread: caller {} has no process identity", thread_id);
+        return RET_ERROR(SCE_KERNEL_ERROR_ERROR);
     }
+    const bool is_shell = identity->is_shell();
+    const bool shell_priority = is_shell && init_priority > SCE_KERNEL_LOWEST_PRIORITY_USER && init_priority <= 255;
     if (!name)
         return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
+    const SceUInt32 allowed_attrs = THREAD_CREATE_ATTRS | THREAD_ATTR_UNKNOWN_02000000;
+    const SceUInt32 allowed_cpu_mask = SCE_KERNEL_CPU_MASK_USER_ALL | SCE_KERNEL_CPU_MASK_SYSTEM;
     if (!entry)
         return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_ADDR);
-    if (init_priority != SCE_KERNEL_CURRENT_THREAD_PRIORITY && !is_user_priority(init_priority))
+    if (!options)
+        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
+    SceKernelThreadOptParam opt{};
+    if (const Address option = options->option.address()) {
+        MemState &mem = caller->cpu->mem;
+        if (!is_valid_addr_len(mem, option, sizeof(opt.size)))
+            return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
+        const SceSize size = options->option.get(mem)->size;
+        if (size > sizeof(opt))
+            return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_SIZE);
+        if (!is_valid_addr_len(mem, option, size))
+            return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
+        memcpy(&opt, options->option.get(mem), size);
+    }
+    LOG_DEBUG("Creating thread '{}' with priority {} and options: stack_size {}, cpu_affinity_mask {}, attr {}", name, init_priority, options->stack_size, log_hex(options->cpu_affinity_mask), log_hex(options->attr));
+    const SceUInt32 cpu_affinity_mask = options->cpu_affinity_mask;
+    if (init_priority != SCE_KERNEL_CURRENT_THREAD_PRIORITY && !is_user_priority(init_priority) && !shell_priority) {
+        LOG_WARN("Thread '{}' rejected: invalid priority {}", name, init_priority);
         return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_PRIORITY);
-    const SceSize stack_size = static_cast<SceSize>(options->stack_size);
-    if (stack_size == 0 || stack_size > SCE_KERNEL_THREAD_STACK_SIZE_MAX)
+    }
+    if (options->stack_size <= 0 || options->stack_size > SCE_KERNEL_THREAD_STACK_SIZE_MAX)
         return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_STACK_SIZE);
-    if (emuenv.kernel.get_thread(thread_id)->in_event_handler())
-        return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_CONTEXT);
-    if (options->cpu_affinity_mask & ~SCE_KERNEL_CPU_MASK_USER_ALL)
+    if (cpu_affinity_mask & ~allowed_cpu_mask) {
+        LOG_WARN("Thread '{}' rejected: invalid CPU affinity {}", name, log_hex(cpu_affinity_mask));
         return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_CPU_AFFINITY_MASK);
-    if (options->attr & ~THREAD_CREATE_ATTRS)
+    }
+    if (options->attr & ~allowed_attrs) {
+        LOG_WARN("Thread '{}' rejected: invalid attributes {}", name, log_hex(options->attr));
         return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_ATTR);
+    }
+    if (caller->in_event_handler())
+        return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_CONTEXT);
     if (const SceInt32 error = check_thread_options(opt))
         return RET_ERROR(error);
     // The new thread starts at the creating thread's current priority
     if (init_priority == SCE_KERNEL_CURRENT_THREAD_PRIORITY)
-        init_priority = emuenv.kernel.get_thread(thread_id)->get_priority();
+        init_priority = caller->get_priority();
 
-    const ThreadStateRef thread = emuenv.kernel.create_thread(emuenv.mem, name, entry.cast<void>(), init_priority, options->cpu_affinity_mask, options->stack_size, options->attr);
+    const ThreadStatePtr thread = emuenv.kernel.create_thread_from_caller(caller, name, entry.cast<void>(), init_priority, cpu_affinity_mask, options->stack_size, options->attr);
     if (!thread)
         return RET_ERROR(SCE_KERNEL_ERROR_ERROR);
+    if (shell_priority)
+        LOG_WARN("Shell thread '{}' created with experimental priority {}", name, init_priority);
+    if (options->attr & THREAD_ATTR_UNKNOWN_02000000)
+        LOG_WARN("Thread '{}' created with attribute 0x02000000; its effect is not emulated", name);
+    if (is_shell && (options->cpu_affinity_mask & SCE_KERNEL_CPU_MASK_SYSTEM))
+        LOG_INFO("Shell thread '{}' created with system CPU affinity {}", name, log_hex(options->cpu_affinity_mask));
     return thread->id;
 }
 
@@ -1624,7 +1974,9 @@ static int delay_thread(KernelState &kernel, SceUID thread_id, SceUInt delay_us)
 
     // Shorter delays last 200 microseconds
     delay_us = std::max(delay_us, 200u);
-    const ThreadStateRef thread = kernel.get_thread(thread_id);
+    const ThreadStatePtr thread = kernel.get_thread(thread_id);
+    if (!thread)
+        return SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID;
     const Deadline deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(delay_us);
     return thread->delay_until(deadline, false);
 }
@@ -1637,7 +1989,9 @@ static int delay_thread_cb(KernelState &kernel, SceUID thread_id, SceUInt delay_
     delay_us = std::max(delay_us, 200u);
     // Time spent in callbacks counts toward the delay
     const Deadline deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(delay_us);
-    const ThreadStateRef thread = kernel.get_thread(thread_id);
+    const ThreadStatePtr thread = kernel.get_thread(thread_id);
+    if (!thread)
+        return SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID;
     return thread->delay_until(deadline, true);
 }
 
@@ -1648,9 +2002,7 @@ EXPORT(int, sceKernelDelayThread, SceUInt delay) {
 
 EXPORT(int, sceKernelDelayThread200, SceUInt delay) {
     TRACY_FUNC(sceKernelDelayThread200, delay);
-    if (delay < 201)
-        delay = 201;
-    return delay_thread(emuenv.kernel, thread_id, delay);
+    return delay_thread(emuenv.kernel, thread_id, std::max(delay, 201u));
 }
 
 EXPORT(int, sceKernelDelayThreadCB, SceUInt delay) {
@@ -1660,19 +2012,22 @@ EXPORT(int, sceKernelDelayThreadCB, SceUInt delay) {
 
 EXPORT(int, sceKernelDelayThreadCB200, SceUInt delay) {
     TRACY_FUNC(sceKernelDelayThreadCB200, delay);
-    if (delay < 201)
-        delay = 201;
-    return delay_thread_cb(emuenv.kernel, thread_id, delay);
+    return delay_thread_cb(emuenv.kernel, thread_id, std::max(delay, 201u));
 }
 
 EXPORT(int, sceKernelDeleteCallback, SceUID callbackId) {
     TRACY_FUNC(sceKernelDeleteCallback, callbackId);
+    const ThreadStatePtr caller = emuenv.kernel.get_thread(thread_id);
+    if (!caller)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
     const CallbackRef cb = emuenv.kernel.objects.find<Callback>(callbackId);
     if (!cb)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_CALLBACK_ID);
-    const ThreadStateRef owner = emuenv.kernel.get_thread(cb->thread_id);
+    const ThreadStatePtr owner = emuenv.kernel.get_thread(cb->thread_id);
     if (!owner)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
+    if (&caller->cpu->mem != &owner->cpu->mem)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_CALLBACK_ID);
     if (!owner->delete_callback(*cb))
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_CALLBACK_ID);
     return 0;
@@ -1680,6 +2035,11 @@ EXPORT(int, sceKernelDeleteCallback, SceUID callbackId) {
 
 EXPORT(int, sceKernelDeleteCond, SceUID condition_variable_id) {
     TRACY_FUNC(sceKernelDeleteCond, condition_variable_id);
+    const ThreadStatePtr caller = emuenv.kernel.get_thread(thread_id);
+    if (!caller)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
+    if (!threadmgr::find_process_sync_object<HeavyCond>(emuenv.kernel, *caller, condition_variable_id))
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_COND_ID);
     if (!emuenv.kernel.objects.remove<HeavyCond>(condition_variable_id, thread_id))
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_COND_ID);
 
@@ -1688,7 +2048,10 @@ EXPORT(int, sceKernelDeleteCond, SceUID condition_variable_id) {
 
 EXPORT(int, sceKernelDeleteEventFlag, SceUID event_id) {
     TRACY_FUNC(sceKernelDeleteEventFlag, event_id);
-    if (!emuenv.kernel.objects.remove<EventFlag>(event_id, thread_id))
+    const ThreadStatePtr caller = emuenv.kernel.get_thread(thread_id);
+    if (!caller)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
+    if (!emuenv.kernel.objects.remove_event_flag_reference(event_id, thread_id, false, uses_legacy_event_flag_uid_rules(emuenv, caller->cpu->mem)))
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_EVF_ID);
 
     return SCE_KERNEL_OK;
@@ -1696,7 +2059,16 @@ EXPORT(int, sceKernelDeleteEventFlag, SceUID event_id) {
 
 EXPORT(SceInt32, sceKernelDeleteMsgPipe, SceUID msgPipeId) {
     TRACY_FUNC(sceKernelDeleteMsgPipe, msgPipeId);
-    if (!emuenv.kernel.objects.remove<MsgPipe>(msgPipeId, thread_id))
+
+    const auto process_id = emuenv.kernel.get_thread_process_id(thread_id);
+    if (!process_id)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
+
+    const auto msgpipe = emuenv.kernel.objects.find<MsgPipe>(msgPipeId);
+    if (!msgpipe || msgpipe->get_creator_process_id() != *process_id)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_MSG_PIPE_ID);
+
+    if (!emuenv.kernel.objects.remove<MsgPipe>(msgPipeId, thread_id, *process_id))
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_MSG_PIPE_ID);
 
     return SCE_KERNEL_OK;
@@ -1704,6 +2076,11 @@ EXPORT(SceInt32, sceKernelDeleteMsgPipe, SceUID msgPipeId) {
 
 EXPORT(int, sceKernelDeleteMutex, SceUID mutexid) {
     TRACY_FUNC(sceKernelDeleteMutex, mutexid);
+    const ThreadStatePtr thread = emuenv.kernel.get_thread(thread_id);
+    if (!thread)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
+    if (!threadmgr::find_heavy_mutex(emuenv.kernel, *thread, mutexid))
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_MUTEX_ID);
     if (!emuenv.kernel.objects.remove<HeavyMutex>(mutexid, thread_id))
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_MUTEX_ID);
 
@@ -1720,6 +2097,11 @@ EXPORT(SceInt32, sceKernelDeleteRWLock, SceUID lock_id) {
 
 EXPORT(int, sceKernelDeleteSema, SceUID semaid) {
     TRACY_FUNC(sceKernelDeleteSema, semaid);
+    const ThreadStatePtr caller = emuenv.kernel.get_thread(thread_id);
+    if (!caller)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
+    if (!threadmgr::find_semaphore(emuenv.kernel, *caller, semaid))
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_SEMA_ID);
     if (!emuenv.kernel.objects.remove<Semaphore>(semaid, thread_id))
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_SEMA_ID);
 
@@ -1728,7 +2110,10 @@ EXPORT(int, sceKernelDeleteSema, SceUID semaid) {
 
 EXPORT(int, sceKernelDeleteSimpleEvent, SceUID event_id) {
     TRACY_FUNC(sceKernelDeleteSimpleEvent, event_id);
-    if (!emuenv.kernel.objects.remove<SimpleEvent>(event_id, thread_id))
+    const auto pid = emuenv.kernel.get_thread_process_id(thread_id);
+    if (!pid)
+        return RET_ERROR(SCE_KERNEL_ERROR_ERROR);
+    if (!emuenv.kernel.objects.remove<SimpleEvent>(event_id, thread_id, *pid))
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_SIMPLE_EVENT_ID);
 
     return SCE_KERNEL_OK;
@@ -1738,13 +2123,21 @@ EXPORT(int, sceKernelDeleteThread, SceUID thid) {
     TRACY_FUNC(sceKernelDeleteThread, thid);
     if (thid == 0)
         return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_THREAD_ID);
-    const ThreadStateRef thread = emuenv.kernel.get_thread(thid);
+    const ThreadStatePtr caller = emuenv.kernel.get_thread(thread_id);
+    if (!caller)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
+    if (caller->in_event_handler())
+        return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_CONTEXT);
+    const ThreadStatePtr thread = emuenv.kernel.get_thread(thid);
     if (!thread)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
-    if (emuenv.kernel.get_thread(thread_id)->in_event_handler())
-        return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_CONTEXT);
     // A thread can't delete itself, it has to exit and delete
     if (thid == thread_id)
+        return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_THREAD_ID);
+    const auto caller_process_id = emuenv.kernel.get_thread_process_id(thread_id);
+    if (!caller_process_id)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
+    if (emuenv.kernel.get_thread_process_id(thid) != caller_process_id)
         return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_THREAD_ID);
     if (const SceInt32 error = thread->remove_dormant())
         return RET_ERROR(error);
@@ -1753,7 +2146,10 @@ EXPORT(int, sceKernelDeleteThread, SceUID thid) {
 
 EXPORT(int, sceKernelDeleteTimer, SceUID timer_handle) {
     TRACY_FUNC(sceKernelDeleteTimer, timer_handle);
-    if (!emuenv.kernel.objects.remove<Timer>(timer_handle, thread_id))
+    const auto pid = emuenv.kernel.get_thread_process_id(thread_id);
+    if (!pid)
+        return RET_ERROR(SCE_KERNEL_ERROR_ERROR);
+    if (!emuenv.kernel.objects.remove<Timer>(timer_handle, thread_id, *pid))
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_TIMER_ID);
 
     return SCE_KERNEL_OK;
@@ -1761,7 +2157,9 @@ EXPORT(int, sceKernelDeleteTimer, SceUID timer_handle) {
 
 EXPORT(int, sceKernelExitDeleteThread, int status) {
     TRACY_FUNC(sceKernelExitDeleteThread, status);
-    const ThreadStateRef thread = emuenv.kernel.get_thread(thread_id);
+    const ThreadStatePtr thread = emuenv.kernel.get_thread(thread_id);
+    if (!thread)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
     thread->exit_delete(status);
 
     return status;
@@ -1772,22 +2170,83 @@ EXPORT(SceInt32, sceKernelGetCallbackCount, SceUID callbackId) {
     const CallbackRef cb = emuenv.kernel.objects.find<Callback>(callbackId);
     if (!cb)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_CALLBACK_ID);
-    const ThreadStateRef owner = emuenv.kernel.get_thread(cb->thread_id);
+    const ThreadStatePtr owner = emuenv.kernel.get_thread(cb->thread_id);
     if (!owner)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
 
     return owner->callback_notifications(*cb).count;
 }
 
-EXPORT(int, sceKernelGetMsgPipeCreatorId) {
-    TRACY_FUNC(sceKernelGetMsgPipeCreatorId);
-    return UNIMPLEMENTED();
+// Finds an openable object by name, optionally returning a separate message-pipe reference UID.
+template <KernelObjectClass T>
+static SceUID open_by_name(EmuEnvState &emuenv, const char *export_name, SceUID thread_id, Ptr<const char> name, bool create_reference = false) {
+    const ThreadStatePtr caller = emuenv.kernel.get_thread(thread_id);
+    if (!caller)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
+    if (!name)
+        return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_ADDR);
+    char name_copy[SCE_UID_NAMELEN + 1];
+    const int name_length = copy_guest_string(caller->cpu->mem, name, name_copy);
+    if (name_length < 0)
+        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
+    if (name_length > SCE_UID_NAMELEN)
+        return RET_ERROR(SCE_KERNEL_ERROR_UID_NAME_TOO_LONG);
+
+    const auto found = emuenv.kernel.objects.find_if<T>([&](const T &object) {
+        return (object.attr & SCE_KERNEL_ATTR_OPENABLE) && strncmp(object.name, name_copy, sizeof(object.name)) == 0;
+    });
+    if (!found) {
+        LOG_WARN("{}: no openable kernel object named '{}' was found", export_name, name_copy);
+        return RET_ERROR(SCE_KERNEL_ERROR_UID_CANNOT_FIND_BY_NAME);
+    }
+    if (create_reference) {
+        if constexpr (T::uid_class == UidClass::msg_pipe) {
+            const SceUID handle_id = emuenv.kernel.get_next_uid();
+            if (!emuenv.kernel.objects.open_msg_pipe_reference<T>(handle_id, found->uid)) {
+                LOG_WARN("{}: named message pipe '{}' disappeared before its reference could be opened", export_name, name_copy);
+                return RET_ERROR(SCE_KERNEL_ERROR_UID_CANNOT_FIND_BY_NAME);
+            }
+            const auto process_id = emuenv.kernel.get_thread_process_id(thread_id);
+            if (!process_id || found->set_system_event(SCE_KERNEL_EVENT_OPEN, system_event_user_data(thread_id, *process_id)) != SCE_KERNEL_OK) {
+                if (!emuenv.kernel.objects.close_msg_pipe_reference<T>(handle_id))
+                    LOG_WARN("{}: failed to close temporary message-pipe reference {}", export_name, handle_id);
+                LOG_WARN("{}: named message pipe '{}' disappeared before its open event could be set", export_name, name_copy);
+                return RET_ERROR(SCE_KERNEL_ERROR_UID_CANNOT_FIND_BY_NAME);
+            }
+            return handle_id;
+        }
+        return RET_ERROR(SCE_KERNEL_ERROR_ERROR);
+    }
+    if constexpr (T::uid_class == UidClass::semaphore) {
+        if (found->address_space != &caller->cpu->mem) {
+            const auto identity = emuenv.kernel.get_process_identity(caller->cpu->mem);
+            if (!identity || !emuenv.kernel.objects.open_semaphore_reference(found->uid, identity->pid)) {
+                LOG_WARN("{}: named semaphore '{}' disappeared before its reference could be opened", export_name, name_copy);
+                return RET_ERROR(SCE_KERNEL_ERROR_UID_CANNOT_FIND_BY_NAME);
+            }
+        }
+    }
+    return found->uid;
+}
+
+EXPORT(SceUID, sceKernelGetMsgPipeCreatorId, Ptr<const char> pName) {
+    TRACY_FUNC(sceKernelGetMsgPipeCreatorId, pName);
+    const SceUID msgpipe_id = open_by_name<MsgPipe>(emuenv, export_name, thread_id, pName);
+    if (msgpipe_id < 0)
+        return msgpipe_id;
+
+    const MsgPipeRef msgpipe = emuenv.kernel.objects.find<MsgPipe>(msgpipe_id);
+    if (!msgpipe)
+        return RET_ERROR(SCE_KERNEL_ERROR_UID_CANNOT_FIND_BY_NAME);
+    return msgpipe->get_creator_process_id();
 }
 
 EXPORT(int, sceKernelGetProcessId) {
     TRACY_FUNC(sceKernelGetProcessId);
-    STUBBED("pid: 1");
-    return PROCESS_ID;
+    const auto pid = emuenv.kernel.get_thread_process_id(thread_id);
+    if (!pid)
+        return RET_ERROR(SCE_KERNEL_ERROR_ERROR);
+    return *pid;
 }
 
 EXPORT(uint64_t, sceKernelGetSystemTimeWide) {
@@ -1802,7 +2261,7 @@ EXPORT(SceInt32, sceKernelGetThreadCpuAffinityMask, SceUID thid) {
 
 EXPORT(int, sceKernelGetThreadStackFreeSize, SceUID thid) {
     TRACY_FUNC(sceKernelGetThreadStackFreeSize, thid);
-    const ThreadStateRef thread = emuenv.kernel.get_thread(thid ? thid : thread_id);
+    const ThreadStatePtr thread = emuenv.kernel.get_thread(thid ? thid : thread_id);
     if (!thread)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
 
@@ -1811,7 +2270,12 @@ EXPORT(int, sceKernelGetThreadStackFreeSize, SceUID thid) {
 
 EXPORT(Ptr<void>, sceKernelGetThreadTLSAddr, SceUID thid, int key) {
     TRACY_FUNC(sceKernelGetThreadTLSAddr, thid, key);
-    return emuenv.kernel.get_thread_tls_addr(emuenv.mem, thid, key);
+    const ThreadStatePtr caller = emuenv.kernel.get_thread(thread_id);
+    if (!caller) {
+        LOG_ERROR("Cannot get TLS address for unknown caller {}", thread_id);
+        return {};
+    }
+    return emuenv.kernel.get_thread_tls_addr(caller->cpu->mem, thid ? thid : thread_id, key);
 }
 
 EXPORT(SceInt32, sceKernelGetThreadmgrUIDClass, SceUID uid) {
@@ -1830,7 +2294,7 @@ EXPORT(SceInt32, sceKernelGetThreadmgrUIDClass, SceUID uid) {
 
 EXPORT(uint64_t, sceKernelGetTimerBaseWide, SceUID timer_handle) {
     TRACY_FUNC(sceKernelGetTimerBaseWide, timer_handle);
-    const TimerRef timer = emuenv.kernel.objects.find<Timer>(timer_handle);
+    const TimerRef timer = find_process_timer(emuenv, thread_id, timer_handle);
     uint64_t base;
     // An error code could be taken for a time, so an unknown timer gets all ones
     if (!timer || timer->get_base(base) != SCE_KERNEL_OK) {
@@ -1843,7 +2307,7 @@ EXPORT(uint64_t, sceKernelGetTimerBaseWide, SceUID timer_handle) {
 
 EXPORT(uint64_t, sceKernelGetTimerTimeWide, SceUID timer_handle) {
     TRACY_FUNC(sceKernelGetTimerTimeWide, timer_handle);
-    const TimerRef timer = emuenv.kernel.objects.find<Timer>(timer_handle);
+    const TimerRef timer = find_process_timer(emuenv, thread_id, timer_handle);
     uint64_t count;
     // An error code could be taken for a time, so an unknown timer gets all ones
     if (!timer || timer->get_time(count) != SCE_KERNEL_OK) {
@@ -1859,7 +2323,7 @@ EXPORT(SceInt32, sceKernelNotifyCallback, SceUID callbackId, SceInt32 notifyArg)
     const CallbackRef cb = emuenv.kernel.objects.find<Callback>(callbackId);
     if (!cb)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_CALLBACK_ID);
-    const ThreadStateRef owner = emuenv.kernel.get_thread(cb->thread_id);
+    const ThreadStatePtr owner = emuenv.kernel.get_thread(cb->thread_id);
     if (!owner)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
 
@@ -1908,22 +2372,55 @@ static SceUID sysmem_open_by_name(EmuEnvState &emuenv, const char *export_name, 
 
 EXPORT(SceUID, sceKernelOpenCond, Ptr<const char> pName) {
     TRACY_FUNC(sceKernelOpenCond, pName);
-    return open_by_name<HeavyCond>(emuenv, export_name, pName);
+    const ThreadStatePtr caller = emuenv.kernel.get_thread(thread_id);
+    if (!caller)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
+    if (!pName)
+        return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_ADDR);
+    char name[SCE_UID_NAMELEN + 1];
+    const int length = copy_guest_string(caller->cpu->mem, pName, name);
+    if (length < 0)
+        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
+    if (length > SCE_UID_NAMELEN)
+        return RET_ERROR(SCE_KERNEL_ERROR_UID_NAME_TOO_LONG);
+    const auto found = emuenv.kernel.objects.find_if<HeavyCond>([&](const HeavyCond &object) {
+        const bool accessible = object.address_space ? object.address_space == &caller->cpu->mem : emuenv.kernel.is_primary_address_space(caller->cpu->mem);
+        return accessible && (object.attr & SCE_KERNEL_ATTR_OPENABLE) && strncmp(object.name, name, sizeof(object.name)) == 0;
+    });
+    return found ? found->uid : RET_ERROR(SCE_KERNEL_ERROR_UID_CANNOT_FIND_BY_NAME);
 }
 
 EXPORT(SceUID, sceKernelOpenEventFlag, Ptr<const char> pName) {
     TRACY_FUNC(sceKernelOpenEventFlag, pName);
-    return open_by_name<EventFlag>(emuenv, export_name, pName);
+    const ThreadStatePtr caller = emuenv.kernel.get_thread(thread_id);
+    if (!caller)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
+    if (!pName)
+        return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_ADDR);
+    char name_copy[SCE_UID_NAMELEN + 1];
+    const int name_length = copy_guest_string(caller->cpu->mem, pName, name_copy);
+    if (name_length < 0)
+        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
+    if (name_length > SCE_UID_NAMELEN)
+        return RET_ERROR(SCE_KERNEL_ERROR_UID_NAME_TOO_LONG);
+
+    const SceUID uid = emuenv.kernel.get_next_uid();
+    if (!emuenv.kernel.objects.open_event_flag_reference<EventFlag>(uid, [=](const EventFlag &evf) {
+            return (evf.attr & SCE_KERNEL_ATTR_OPENABLE) && strncmp(evf.name, name_copy, sizeof(evf.name)) == 0;
+        }))
+        return RET_ERROR(SCE_KERNEL_ERROR_UID_CANNOT_FIND_BY_NAME);
+
+    return uid;
 }
 
 EXPORT(SceUID, sceKernelOpenMsgPipe, Ptr<const char> pName) {
     TRACY_FUNC(sceKernelOpenMsgPipe, pName);
-    return sysmem_open_by_name<MsgPipe>(emuenv, export_name, pName);
+    return open_by_name<MsgPipe>(emuenv, export_name, thread_id, pName, true);
 }
 
 EXPORT(SceUID, sceKernelOpenMutex, Ptr<const char> pName) {
     TRACY_FUNC(sceKernelOpenMutex, pName);
-    return open_by_name<HeavyMutex>(emuenv, export_name, pName);
+    return open_by_name<HeavyMutex>(emuenv, export_name, thread_id, pName);
 }
 
 EXPORT(int, sceKernelOpenMutex_089) {
@@ -1933,48 +2430,49 @@ EXPORT(int, sceKernelOpenMutex_089) {
 
 EXPORT(SceUID, sceKernelOpenRWLock, Ptr<const char> pName) {
     TRACY_FUNC(sceKernelOpenRWLock, pName);
-    return open_by_name<RWLock>(emuenv, export_name, pName);
+    return open_by_name<RWLock>(emuenv, export_name, thread_id, pName);
 }
 
 EXPORT(SceUID, sceKernelOpenSema, Ptr<const char> pName) {
     TRACY_FUNC(sceKernelOpenSema, pName);
-    return open_by_name<Semaphore>(emuenv, export_name, pName);
+    return open_by_name<Semaphore>(emuenv, export_name, thread_id, pName);
 }
 
 EXPORT(SceUID, sceKernelOpenSimpleEvent, Ptr<const char> pName) {
     TRACY_FUNC(sceKernelOpenSimpleEvent, pName);
-    const SceUID uid = sysmem_open_by_name<SimpleEvent>(emuenv, export_name, pName);
+    const auto pid = emuenv.kernel.get_thread_process_id(thread_id);
+    if (!pid)
+        return RET_ERROR(SCE_KERNEL_ERROR_ERROR);
+    const SceUID uid = open_by_name<SimpleEvent>(emuenv, export_name, thread_id, pName);
     if (uid < 0)
         return uid;
     // A delete that came first wins, as if the name wasn't found
     const SimpleEventRef event = emuenv.kernel.objects.find<SimpleEvent>(uid);
-    if (!event || event->set_system_event(SCE_KERNEL_EVENT_OPEN, system_event_user_data(thread_id)) != SCE_KERNEL_OK)
+    if (!event || event->set_system_event(SCE_KERNEL_EVENT_OPEN, system_event_user_data(thread_id, *pid)) != SCE_KERNEL_OK)
         return RET_ERROR(SCE_KERNEL_ERROR_UID_CANNOT_FIND_BY_NAME);
     return uid;
 }
 
 EXPORT(SceUID, sceKernelOpenTimer, Ptr<const char> pName) {
     TRACY_FUNC(sceKernelOpenTimer, pName);
-    return sysmem_open_by_name<Timer>(emuenv, export_name, pName);
+    return open_by_name<Timer>(emuenv, export_name, thread_id, pName);
 }
 
 EXPORT(int, sceKernelPollSema, SceUID semaid, int32_t needCount) {
     TRACY_FUNC(sceKernelPollSema, semaid, needCount);
-    // The count is checked once the UID names an object, before its class is
-    const Ref<KernelObject> object = emuenv.kernel.objects.find(semaid);
-    if (!object)
+    const ThreadStatePtr caller = emuenv.kernel.get_thread(thread_id);
+    if (!caller)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
+    const SemaphoreRef semaphore = threadmgr::find_semaphore(emuenv.kernel, *caller, semaid);
+    if (!semaphore) {
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_SEMA_ID);
-    if (needCount < 1)
-        return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_COUNT);
-    const SemaphoreRef semaphore = ref_cast<Semaphore>(object);
-    if (!semaphore)
-        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_SEMA_ID);
-    return semaphore->poll(*emuenv.kernel.get_thread(thread_id), needCount);
+    }
+    return semaphore->poll(*caller, needCount);
 }
 
 EXPORT(SceInt32, sceKernelPulseEvent, SceUID event_id, SceUInt32 set_pattern, SceUInt64 user_data) {
     TRACY_FUNC(sceKernelPulseEvent, event_id, set_pattern, user_data);
-    const EventRef event = emuenv.kernel.objects.find<Event>(event_id);
+    const EventRef event = ref_cast<Event>(emuenv.kernel.objects.find(event_id));
     if (!event)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_EVENT_ID);
     return event->set_or_pulse(set_pattern, user_data, false);
@@ -1982,7 +2480,7 @@ EXPORT(SceInt32, sceKernelPulseEvent, SceUID event_id, SceUInt32 set_pattern, Sc
 
 EXPORT(SceInt32, sceKernelRegisterCallbackToEvent, SceUID event_id, SceUID callback_id) {
     TRACY_FUNC(sceKernelRegisterCallbackToEvent, event_id, callback_id);
-    const EventRef event = emuenv.kernel.objects.find<Event>(event_id);
+    const EventRef event = ref_cast<Event>(emuenv.kernel.objects.find(event_id));
     if (!event)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_EVENT_ID);
     CallbackRef callback = emuenv.kernel.objects.find<Callback>(callback_id);
@@ -1994,7 +2492,7 @@ EXPORT(SceInt32, sceKernelRegisterCallbackToEvent, SceUID event_id, SceUID callb
 
 EXPORT(int, sceKernelResumeThreadForVM, SceUID threadId) {
     TRACY_FUNC(sceKernelResumeThreadForVM, threadId);
-    ThreadStateRef thread;
+    ThreadStatePtr thread;
     if (const int error = vm_target(emuenv, thread_id, threadId, thread))
         return RET_ERROR(error);
     const int count = thread->vm_resume();
@@ -2005,15 +2503,20 @@ EXPORT(int, sceKernelSendSignal, SceUID target_thread_id) {
     TRACY_FUNC(sceKernelSendSignal, target_thread_id);
     if (target_thread_id == 0)
         return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_THREAD_ID);
-    const ThreadStateRef thread = emuenv.kernel.get_thread(target_thread_id);
+    const ThreadStatePtr caller = emuenv.kernel.get_thread(thread_id);
+    if (!caller)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
+    const ThreadStatePtr thread = emuenv.kernel.get_thread(target_thread_id);
     if (!thread)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
+    if (!emuenv.kernel.is_primary_address_space(caller->cpu->mem) && &caller->cpu->mem != &thread->cpu->mem)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
     return thread->send_signal();
 }
 
 EXPORT(SceInt32, sceKernelSetEvent, SceUID event_id, SceUInt32 set_pattern, SceUInt64 user_data) {
     TRACY_FUNC(sceKernelSetEvent, event_id, set_pattern, user_data);
-    const EventRef event = emuenv.kernel.objects.find<Event>(event_id);
+    const EventRef event = ref_cast<Event>(emuenv.kernel.objects.find(event_id));
     if (!event)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_EVENT_ID);
     return event->set_or_pulse(set_pattern, user_data, true);
@@ -2043,7 +2546,10 @@ EXPORT(SceUInt64, sceKernelSetTimerTimeWide, SceUID timer_handle, SceUInt64 time
 
 EXPORT(int, sceKernelSignalCond, SceUID condid) {
     TRACY_FUNC(sceKernelSignalCond, condid);
-    const CondvarRef condvar = emuenv.kernel.objects.find<HeavyCond>(condid);
+    const ThreadStatePtr caller = emuenv.kernel.get_thread(thread_id);
+    if (!caller)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
+    const auto condvar = threadmgr::find_process_sync_object<HeavyCond>(emuenv.kernel, *caller, condid);
     if (!condvar)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_COND_ID);
     return condvar->signal(Condvar::SignalTarget(Condvar::SignalTarget::Type::Any));
@@ -2051,7 +2557,10 @@ EXPORT(int, sceKernelSignalCond, SceUID condid) {
 
 EXPORT(int, sceKernelSignalCondAll, SceUID condid) {
     TRACY_FUNC(sceKernelSignalCondAll, condid);
-    const CondvarRef condvar = emuenv.kernel.objects.find<HeavyCond>(condid);
+    const ThreadStatePtr caller = emuenv.kernel.get_thread(thread_id);
+    if (!caller)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
+    const auto condvar = threadmgr::find_process_sync_object<HeavyCond>(emuenv.kernel, *caller, condid);
     if (!condvar)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_COND_ID);
     return condvar->signal(Condvar::SignalTarget(Condvar::SignalTarget::Type::All));
@@ -2059,7 +2568,10 @@ EXPORT(int, sceKernelSignalCondAll, SceUID condid) {
 
 EXPORT(int, sceKernelSignalCondTo, SceUID condid, SceUID thread_target) {
     TRACY_FUNC(sceKernelSignalCondTo, condid, thread_target);
-    const CondvarRef condvar = emuenv.kernel.objects.find<HeavyCond>(condid);
+    const ThreadStatePtr caller = emuenv.kernel.get_thread(thread_id);
+    if (!caller)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
+    const auto condvar = threadmgr::find_process_sync_object<HeavyCond>(emuenv.kernel, *caller, condid);
     if (!condvar)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_COND_ID);
     if (!emuenv.kernel.get_thread(thread_target))
@@ -2069,13 +2581,10 @@ EXPORT(int, sceKernelSignalCondTo, SceUID condid, SceUID thread_target) {
 
 EXPORT(int, sceKernelSignalSema, SceUID semaid, int signal) {
     TRACY_FUNC(sceKernelSignalSema, semaid, signal);
-    // The count is checked once the UID names an object, before its class is
-    const Ref<KernelObject> object = emuenv.kernel.objects.find(semaid);
-    if (!object)
-        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_SEMA_ID);
-    if (signal < 0)
-        return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_COUNT);
-    const SemaphoreRef semaphore = ref_cast<Semaphore>(object);
+    const ThreadStatePtr caller = emuenv.kernel.get_thread(thread_id);
+    if (!caller)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
+    const SemaphoreRef semaphore = threadmgr::find_semaphore(emuenv.kernel, *caller, semaid);
     if (!semaphore)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_SEMA_ID);
     return semaphore->signal(signal);
@@ -2083,7 +2592,7 @@ EXPORT(int, sceKernelSignalSema, SceUID semaid, int signal) {
 
 EXPORT(int, sceKernelStartTimer, SceUID timer_handle) {
     TRACY_FUNC(sceKernelStartTimer, timer_handle);
-    const TimerRef timer = emuenv.kernel.objects.find<Timer>(timer_handle);
+    const TimerRef timer = find_process_timer(emuenv, thread_id, timer_handle);
     if (!timer)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_TIMER_ID);
     return timer->start();
@@ -2091,7 +2600,7 @@ EXPORT(int, sceKernelStartTimer, SceUID timer_handle) {
 
 EXPORT(int, sceKernelStopTimer, SceUID timer_handle) {
     TRACY_FUNC(sceKernelStopTimer, timer_handle);
-    const TimerRef timer = emuenv.kernel.objects.find<Timer>(timer_handle);
+    const TimerRef timer = find_process_timer(emuenv, thread_id, timer_handle);
     if (!timer)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_TIMER_ID);
     return timer->stop();
@@ -2099,7 +2608,7 @@ EXPORT(int, sceKernelStopTimer, SceUID timer_handle) {
 
 EXPORT(int, sceKernelSuspendThreadForVM, SceUID threadId) {
     TRACY_FUNC(sceKernelSuspendThreadForVM, threadId);
-    ThreadStateRef thread;
+    ThreadStatePtr thread;
     if (const int error = vm_target(emuenv, thread_id, threadId, thread))
         return RET_ERROR(error);
     const int count = thread->vm_suspend();
@@ -2108,10 +2617,13 @@ EXPORT(int, sceKernelSuspendThreadForVM, SceUID threadId) {
 
 EXPORT(int, sceKernelTryLockMutex, SceUID mutexid, int lock_count) {
     TRACY_FUNC(sceKernelTryLockMutex, mutexid, lock_count);
-    const MutexRef mutex = emuenv.kernel.objects.find<HeavyMutex>(mutexid);
+    const ThreadStatePtr thread = emuenv.kernel.get_thread(thread_id);
+    if (!thread)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
+    const MutexRef mutex = threadmgr::find_heavy_mutex(emuenv.kernel, *thread, mutexid);
     if (!mutex)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_MUTEX_ID);
-    return mutex->try_acquire(*emuenv.kernel.get_thread(thread_id), lock_count);
+    return mutex->try_acquire(*thread, lock_count);
 }
 
 EXPORT(SceInt32, sceKernelTryLockReadRWLock, SceUID lock_id) {
@@ -2132,10 +2644,20 @@ EXPORT(SceInt32, sceKernelTryLockWriteRWLock, SceUID lock_id) {
 
 EXPORT(int, sceKernelUnlockMutex, SceUID mutexid, int unlock_count) {
     TRACY_FUNC(sceKernelUnlockMutex, mutexid, unlock_count);
-    const MutexRef mutex = emuenv.kernel.objects.find<HeavyMutex>(mutexid);
-    if (!mutex)
+    const ThreadStatePtr thread = emuenv.kernel.get_thread(thread_id);
+    if (!thread)
+        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
+    const MutexRef mutex = threadmgr::find_heavy_mutex(emuenv.kernel, *thread, mutexid);
+    if (!mutex) {
+        const Address lr = thread->cpu->get_lr();
+        const auto mod = emuenv.kernel.find_module_by_addr(thread->cpu->mem, lr);
+        const SceUID process_id = emuenv.kernel.get_thread_process_id(thread_id).value_or(0);
+        LOG_ERROR("{}: unknown mutex {} for thread '{}' ({}) process {}, PC {}, LR {}, module {} at '{}' (start {})", export_name, log_hex(mutexid),
+            thread->name, thread_id, process_id, log_hex(thread->cpu->get_pc()), log_hex(lr), mod ? mod->info.module_name : "<unknown>",
+            mod ? mod->info.path : "<unknown>", mod ? log_hex(mod->info.start_entry.address()) : log_hex(0));
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_MUTEX_ID);
-    return mutex->release(*emuenv.kernel.get_thread(thread_id), unlock_count);
+    }
+    return mutex->release(*thread, unlock_count);
 }
 
 EXPORT(int, sceKernelUnlockReadRWLock, SceUID lock_id) {
@@ -2156,7 +2678,7 @@ EXPORT(int, sceKernelUnlockWriteRWLock, SceUID lock_id) {
 
 EXPORT(SceInt32, sceKernelUnregisterCallbackFromEvent, SceUID event_id, SceUID callback_id) {
     TRACY_FUNC(sceKernelUnregisterCallbackFromEvent, event_id, callback_id);
-    const EventRef event = emuenv.kernel.objects.find<Event>(event_id);
+    const EventRef event = ref_cast<Event>(emuenv.kernel.objects.find(event_id));
     if (!event)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_EVENT_ID);
     return event->unregister_callback(callback_id);
@@ -2164,7 +2686,7 @@ EXPORT(SceInt32, sceKernelUnregisterCallbackFromEvent, SceUID event_id, SceUID c
 
 EXPORT(SceInt32, sceKernelUnregisterCallbackFromEventAll, SceUID event_id) {
     TRACY_FUNC(sceKernelUnregisterCallbackFromEventAll, event_id);
-    const EventRef event = emuenv.kernel.objects.find<Event>(event_id);
+    const EventRef event = ref_cast<Event>(emuenv.kernel.objects.find(event_id));
     if (!event)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_EVENT_ID);
     return event->unregister_callbacks();

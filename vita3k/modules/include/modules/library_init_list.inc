@@ -16,7 +16,11 @@
 // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 
 LIBRARY(SceAudiodec)
+LIBRARY(SceAppMgr)
 LIBRARY(SceFiber)
+LIBRARY(SceJpeg)
 LIBRARY(taihen)
 LIBRARY(SceSharedFb)
 LIBRARY(SceSysmem)
+LIBRARY(SceTouch)
+LIBRARY(SceVideodec)

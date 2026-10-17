@@ -19,7 +19,10 @@
 
 #include <module/module.h>
 
+#include <cstdint>
+
 struct SceKernelModuleInfo;
 
 DECL_EXPORT(int, sceKernelGetModuleInfoByAddr, Ptr<void> addr, SceKernelModuleInfo *info);
-DECL_EXPORT(int, sceClibPrintf, const char *fmt, module::vargs args);
+DECL_EXPORT(int, sceClibPrintf, Ptr<const char> fmt, module::vargs args);
+DECL_EXPORT(int, sceKernelGetRandomNumber, uint64_t *output, unsigned int size);

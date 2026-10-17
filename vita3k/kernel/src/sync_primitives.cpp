@@ -15,6 +15,7 @@
 // with this program; if not, write to the Free Software Foundation, Inc.,
 // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 
+#include <cpu/state.h>
 #include <kernel/state.h>
 #include <kernel/sync_primitives.h>
 
@@ -181,11 +182,13 @@ SceInt32 Waitable::check_name(const char *name, SceUInt32 attr) {
 // * Simple events *
 // *****************
 
-Event::Event(SceUInt32 attr, const char *name, SceUInt32 init_pattern, SceUInt64 init_user_data)
+Event::Event(SceUInt32 attr, const char *name, SceUInt32 init_pattern, SceUInt64 init_user_data, SceUID creator_process_id)
     : WithClass(attr, name)
     , auto_reset(attr & SCE_KERNEL_EVENT_ATTR_AUTO_RESET)
     , pattern(init_pattern | SCE_KERNEL_EVENT_CREATE)
-    , last_user_data(init_user_data) {}
+    , last_user_data(init_user_data)
+    , creator_process_id(creator_process_id)
+    , delete_process_id(creator_process_id) {}
 
 Event::~Event() {
     while (!registrations.empty())
@@ -193,8 +196,8 @@ Event::~Event() {
 }
 
 // The create event comes with the creating thread's user data, like the other system events
-SimpleEvent::SimpleEvent(SceUInt32 attr, const char *name, SceUInt32 init_pattern, SceUID creator)
-    : WithUidClass(attr, name, init_pattern, system_event_user_data(creator)) {}
+SimpleEvent::SimpleEvent(SceUInt32 attr, const char *name, SceUInt32 init_pattern, SceUID creator, SceUID process_id)
+    : WithUidClass(attr, name, init_pattern, system_event_user_data(creator, process_id), process_id) {}
 
 SceInt32 SimpleEvent::check_create(const char *name, SceUInt32 attr, SceUInt32 init_pattern, const SceKernelSimpleEventOptParam *opt) {
     if (const SceInt32 error = check_name(name, attr))
@@ -211,9 +214,14 @@ SceInt32 SimpleEvent::check_create(const char *name, SceUInt32 attr, SceUInt32 i
 
 void Event::end_waits(SceUID deleter, std::unique_lock<std::mutex> &guard) {
     // The waits for the delete event get it with the deleting thread's user data, then the others end
-    fire(SCE_KERNEL_EVENT_DELETE, system_event_user_data(deleter), true);
+    fire(SCE_KERNEL_EVENT_DELETE, system_event_user_data(deleter, delete_process_id.load()), true);
     notify_event_callbacks(guard, SCE_KERNEL_EVENT_DELETE);
     wake_all(SCE_KERNEL_ERROR_WAIT_DELETE);
+}
+
+void Event::on_delete(SceUID deleter, SceUID process_id) {
+    delete_process_id.store(process_id ? process_id : creator_process_id);
+    Waitable::on_delete(deleter);
 }
 
 SceInt32 Event::register_callback(KernelState &kernel, CallbackRef callback, SceUID notify_id) {
@@ -512,8 +520,9 @@ inline uint64_t timer_clock() {
         .count();
 }
 
-Timer::Timer(TimerService &timers, SceUInt32 attr, const char *name, SceUID creator)
-    : WithUidClass(attr, name, 0, system_event_user_data(creator))
+Timer::Timer(TimerService &timers, SceUInt32 attr, const char *name, SceUID creator, SceUID process_id)
+    : WithUidClass(attr, name, 0, system_event_user_data(creator, process_id), process_id)
+    , creator_process_id(process_id)
     , timers(timers) {}
 
 SceInt32 Timer::check_create(const char *name, SceUInt32 attr) {
@@ -817,15 +826,17 @@ SceInt32 CondMutex::check_count(SceInt32 count) const {
     return SCE_KERNEL_OK;
 }
 
-Mutex::Mutex(SceUInt32 attr, const char *name, SceInt32 init_count, ThreadStateRef thread, int ceiling)
+Mutex::Mutex(SceUInt32 attr, const char *name, SceInt32 init_count, ThreadStateRef thread, int ceiling, MemState *address_space)
     : CondMutex(attr, name)
     , init_count(init_count)
     , ceiling(ceiling)
+    , address_space(address_space)
+    , creator_thread(thread ? thread->id : 0)
     , lock_count(init_count)
     , owner(init_count > 0 && thread ? thread->id : 0) {}
 
-HeavyMutex::HeavyMutex(SceUInt32 attr, const char *name, SceInt32 init_count, ThreadStateRef thread, int ceiling)
-    : WithUidClass(attr, name, init_count, thread, ceiling) {
+HeavyMutex::HeavyMutex(SceUInt32 attr, const char *name, SceInt32 init_count, ThreadStateRef thread, int ceiling, MemState *address_space)
+    : WithUidClass(attr, name, init_count, thread, ceiling, address_space) {
     if (owner)
         set_owner(*thread);
 }
@@ -1115,10 +1126,12 @@ static SceInt32 hand_over_words(MemState &mem, Ptr<SceKernelLwMutexWork> work, S
     return SCE_KERNEL_OK;
 }
 
-LwMutex::LwMutex(SceUInt32 attr, const char *name, SceInt32 init_count, Ptr<SceKernelLwMutexWork> workarea)
+LwMutex::LwMutex(SceUInt32 attr, const char *name, SceInt32 init_count, Ptr<SceKernelLwMutexWork> workarea, MemState *address_space, SceUID creator_thread)
     : WithUidClass(attr, name)
     , init_count(init_count)
-    , workarea(workarea) {}
+    , workarea(workarea)
+    , address_space(address_space)
+    , creator_thread(creator_thread) {}
 
 SceInt32 LwMutex::check_create(const char *name, SceUInt32 attr, SceInt32 init_count, const SceKernelLwMutexOptParam *opt) {
     if (attr & ~(SCE_KERNEL_MUTEX_ATTR_RECURSIVE | SCE_KERNEL_ATTR_TH_PRIO))
@@ -1504,10 +1517,12 @@ SceInt32 RWLock::cancel(ThreadState &thread, SceUInt32 *num_read_wait_threads, S
 // * Semaphore *
 // **************
 
-Semaphore::Semaphore(SceUInt32 attr, const char *name, SceInt32 init_val, SceInt32 max_val)
+Semaphore::Semaphore(SceUInt32 attr, const char *name, SceInt32 init_val, SceInt32 max_val, MemState *address_space, SceUID creator_thread)
     : WithUidClass(attr, name)
     , init_val(init_val)
     , max(max_val)
+    , address_space(address_space)
+    , creator_thread(creator_thread)
     , val(init_val) {}
 
 SceInt32 Semaphore::check_create(const char *name, SceUInt32 attr, SceInt32 init_val, SceInt32 max_val, const SceKernelSemaOptParam *opt) {
@@ -1626,9 +1641,11 @@ SceInt32 Semaphore::info(SceKernelSemaInfo &info) const {
 // * Condition Variable *
 // **********************
 
-Condvar::Condvar(SceUInt32 attr, const char *name, Ref<CondMutex> associated_mutex)
+Condvar::Condvar(SceUInt32 attr, const char *name, Ref<CondMutex> associated_mutex, MemState *address_space, SceUID creator_thread)
     : Waitable(attr, name)
     , associated_mutex(std::move(associated_mutex))
+    , address_space(address_space)
+    , creator_thread(creator_thread)
     , mutex_id(this->associated_mutex->uid) {}
 
 Condvar::~Condvar() {
@@ -1752,9 +1769,12 @@ SceInt32 HeavyCond::info(SceKernelCondInfo &info) const {
     return SCE_KERNEL_OK;
 }
 
-LwCond::LwCond(SceUInt32 attr, const char *name, Ref<LwMutex> associated_mutex, Ptr<SceKernelLwCondWork> workarea)
-    : WithUidClass(attr, name, std::move(associated_mutex))
+LwCond::LwCond(SceUInt32 attr, const char *name, Ref<LwMutex> associated_mutex, Ptr<SceKernelLwCondWork> workarea, MemState *address_space, SceUID creator_thread)
+    : WithUidClass(attr, name, std::move(associated_mutex), address_space, creator_thread)
     , workarea(workarea) {}
+
+HeavyCond::HeavyCond(SceUInt32 attr, const char *name, MutexRef associated_mutex, MemState *address_space, SceUID creator_thread)
+    : WithUidClass(attr, name, std::move(associated_mutex), address_space, creator_thread) {}
 
 SceInt32 LwCond::info(SceKernelLwCondInfo &info) const {
     const std::lock_guard<std::mutex> guard(mutex);
@@ -2006,8 +2026,8 @@ SceInt32 EventFlag::info(SceKernelEventFlagInfo &info) const {
 // * Msg Pipe  *
 // *************
 
-MsgPipe::MsgPipe(SceUInt32 attr, const char *name, SceSize buf_size, SceUID creator)
-    : WithUidClass(attr, name, 0, system_event_user_data(creator))
+MsgPipe::MsgPipe(SceUInt32 attr, const char *name, SceSize buf_size, SceUID creator_thread_id, SceUID creator_process_id)
+    : WithUidClass(attr, name, 0, system_event_user_data(creator_thread_id, creator_process_id), creator_process_id)
     // A pipe's buffer is a whole number of 4 KiB pages
     , capacity(align(buf_size, 0x1000))
     , buffer(std::make_unique<std::byte[]>(capacity)) {}

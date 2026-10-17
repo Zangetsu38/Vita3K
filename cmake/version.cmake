@@ -44,6 +44,38 @@ if(NOT GIT_COMMIT STREQUAL "")
 	endif()
 endif()
 
+set(GIT_MASTER_COUNT 0)
+if(NOT GIT_HASH STREQUAL "")
+	execute_process(
+		COMMAND ${GIT_EXECUTABLE} fetch --quiet https://github.com/Vita3K/Vita3K.git master
+		WORKING_DIRECTORY ${VITA3K_SOURCE_DIR}
+		RESULT_VARIABLE GIT_MASTER_FETCH_RESULT)
+	if(GIT_MASTER_FETCH_RESULT EQUAL 0)
+		execute_process(
+			COMMAND ${GIT_EXECUTABLE} merge-base ${GIT_COMMIT} FETCH_HEAD
+			WORKING_DIRECTORY ${VITA3K_SOURCE_DIR}
+			OUTPUT_VARIABLE GIT_MASTER_BASE
+			OUTPUT_STRIP_TRAILING_WHITESPACE
+			RESULT_VARIABLE GIT_MASTER_BASE_RESULT)
+		if(GIT_MASTER_BASE_RESULT EQUAL 0 AND NOT GIT_MASTER_BASE STREQUAL "")
+			execute_process(
+				COMMAND ${GIT_EXECUTABLE} rev-list --count ${GIT_MASTER_BASE}
+				WORKING_DIRECTORY ${VITA3K_SOURCE_DIR}
+				OUTPUT_VARIABLE GIT_MASTER_COUNT
+				OUTPUT_STRIP_TRAILING_WHITESPACE
+				RESULT_VARIABLE GIT_MASTER_COUNT_RESULT)
+			if(NOT GIT_MASTER_COUNT_RESULT EQUAL 0 OR NOT GIT_MASTER_COUNT MATCHES "^[0-9]+$")
+				set(GIT_MASTER_COUNT 0)
+				message(WARNING "Failed to count commits at the upstream merge base; updater will use branch commit counts.")
+			endif()
+		else()
+			message(WARNING "Failed to find the upstream merge base; updater will use branch commit counts.")
+		endif()
+	else()
+		message(WARNING "Failed to fetch upstream master; updater will use branch commit counts.")
+	endif()
+endif()
+
 # Value is different when is PR
 if("$ENV{GITHUB_EVENT_NAME}" STREQUAL "pull_request")
 	set(GIT_BRANCH "$ENV{GITHUB_HEAD_REF}")
@@ -67,6 +99,9 @@ execute_process(COMMAND ${CMD}
 	OUTPUT_STRIP_TRAILING_WHITESPACE)
 
 set(VITA3K_OFFICIAL_UPDATE_BUILD 0)
+include("${VITA3K_SOURCE_DIR}/cmake/limule-update.cmake")
+is_limule_update_build(VITA3K_LIMULE_UPDATE_BUILD "${GIT_REPO}" "${GIT_BRANCH}"
+	"$ENV{GITHUB_EVENT_NAME}" "$ENV{GITHUB_REF}" "$ENV{GITHUB_REPOSITORY}")
 
 if (NOT GIT_REPO STREQUAL "")
 	string(FIND ${GIT_REPO} "git@github.com:" IS_GIT_SSH)
