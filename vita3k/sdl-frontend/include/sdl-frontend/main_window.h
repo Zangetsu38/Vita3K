@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include <sdl-frontend/state.h>
+
 struct EmuEnvState;
 struct SDL_Window;
 
@@ -22,6 +24,10 @@ public:
 
     bool initialize(EmuEnvState &emuenv);
     void destroy(EmuEnvState &emuenv);
+    FrontendState &frontend_state();
+
+private:
+    FrontendState state;
 };
 
 } // namespace sdl_frontend

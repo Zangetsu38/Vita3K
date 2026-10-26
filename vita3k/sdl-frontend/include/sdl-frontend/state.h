@@ -8,6 +8,9 @@
 
 #pragma once
 
+#include <SDL3/SDL_rect.h>
+
+#include <cstddef>
 #include <functional>
 #include <string>
 
@@ -19,6 +22,20 @@ struct SDL_Window;
 struct EmuEnvState;
 
 namespace sdl_frontend {
+
+struct ScrollbarLayout {
+    SDL_FRect track;
+    SDL_FRect thumb;
+    std::size_t max_first_index;
+};
+
+enum class FrontendScreen {
+    AppSelector
+};
+
+struct FrontendState {
+    FrontendScreen screen = FrontendScreen::AppSelector;
+};
 
 struct Hooks {
     std::function<void()> on_init;
